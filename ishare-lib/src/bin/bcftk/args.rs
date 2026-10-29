@@ -62,7 +62,8 @@ pub enum Commands {
 
     /// Calculate standardized iHS (integrated haplotype score) from phased
     /// genotypes of biallelic SNPs, following scikit-allel `ihs` and
-    /// `standardize_by_allele_count`. Distances between sites are physical.
+    /// `standardize_by_allele_count`. Distances between sites are physical,
+    /// or genetic with --use-gmap.
     Ihs {
         /// Indexed bcf/vcf files (e.g. one per chromosome). Raw scores are
         /// standardized across all sites of all files.
@@ -73,6 +74,13 @@ pub enum Commands {
         /// bcf/vcf contigs
         #[arg(short = 'g', long, required = true)]
         genome_info: PathBuf,
+
+        /// Integrate EHH over genetic distances (cM) from the genetic maps
+        /// listed in --genome-info instead of physical distances (bp), as
+        /// scikit-allel `ihs(..., map_pos=...)`. --gap-scale and --max-gap
+        /// still apply to physical distances
+        #[arg(long, default_value_t = false)]
+        use_gmap: bool,
 
         /// Stop integrating EHH once it drops to or below this value
         #[arg(long, default_value_t = 0.05)]

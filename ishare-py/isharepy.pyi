@@ -254,11 +254,14 @@ def ihs(
     gap_scale: int = 20000,
     max_gap: int = 200000,
     n_bins: int = 50,
+    use_gmap: bool = False,
 ) -> Dict[str, Any]:
     """
     Standardized iHS of biallelic SNPs in indexed bcf/vcf files with phased
-    genotypes, following scikit-allel `ihs` (physical distance) and
-    `standardize_by_allele_count` over all sites of all files. Keys:
+    genotypes, following scikit-allel `ihs` and `standardize_by_allele_count`
+    over all sites of all files. EHH is integrated over physical distance, or
+    with `use_gmap` over genetic distance from the maps in `ginfo` (as
+    scikit-allel's `map_pos`). Keys:
     `Chromosome`, `Position` (1-based), `GwPos` (genome-wide 0-based),
     `AltCount`, `Ihh0`, `Ihh1`, `RawIHS`, `StdIHS`, `PValue`. Sites with minor
     allele frequency below `min_maf` get no score but still extend haplotypes;

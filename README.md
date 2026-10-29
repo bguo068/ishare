@@ -90,7 +90,9 @@ A small set of BCF/VCF utilities (ported from
   `ihs` and `standardize_by_allele_count`. `--min-maf` leaves rare sites
   unscored but still uses them to extend haplotypes, as scikit-allel;
   `--drop-maf` drops them before scanning, as Python `ibdutils`' `calc_ihs`
-  (`--drop-maf 0.01 --min-maf 0.01`)
+  (`--drop-maf 0.01 --min-maf 0.01`). EHH is integrated over physical
+  distance, or over genetic distance from the `genome.toml` maps with
+  `--use-gmap` (scikit-allel's `map_pos`, also used by Python `ibdutils`)
 
 - **Command Line Tool:** `bcftk`
 

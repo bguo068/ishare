@@ -12,6 +12,7 @@ pub fn main_ihs(args: &Commands) -> Result<()> {
     if let Commands::Ihs {
         inputs,
         genome_info,
+        use_gmap,
         min_ehh,
         min_maf,
         drop_maf,
@@ -32,7 +33,7 @@ pub fn main_ihs(args: &Commands) -> Result<()> {
             gap_scale: Some(*gap_scale),
             max_gap: Some(*max_gap),
         };
-        let res = ihs_from_vcfs(inputs, &ginfo, &params, *drop_maf, *n_bins)
+        let res = ihs_from_vcfs(inputs, &ginfo, &params, *use_gmap, *drop_maf, *n_bins)
             .change_context(BcftkError::Library)?;
 
         let outpath = output
@@ -81,6 +82,7 @@ mod tests {
                 .map(|i| testdata.join(format!("dir004/ihs_chr{i}.bcf")))
                 .collect(),
             genome_info: testdata.join("dir001/genome.toml"),
+            use_gmap: false,
             min_ehh: 0.05,
             min_maf: 0.05,
             drop_maf: 0.0,

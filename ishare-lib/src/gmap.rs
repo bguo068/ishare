@@ -33,13 +33,8 @@ impl GeneticMap {
         let mut gw_chr_start_cm = 0.0f32;
         let mut v = Vec::new();
 
-        let dir = ginfo
-            .map_root
-            .as_ref()
-            .map_or(Path::new("."), |p| Path::new(p));
-        for (chrlen, plinkmap_fn) in ginfo.chromsize.iter().zip(ginfo.gmaps.iter()) {
-            let p = dir.join(plinkmap_fn);
-            let mut chrmap = GeneticMap::from_plink_map(p, *chrlen)?;
+        for (chrid, chrlen) in ginfo.chromsize.iter().enumerate() {
+            let mut chrmap = GeneticMap::from_genome_info_chr(ginfo, chrid)?;
             let chrlen_cm = chrmap.get_size_cm()?;
 
             chrmap.update_to_genome_wide_coords(gw_chr_start_bp, gw_chr_start_cm);
@@ -50,6 +45,18 @@ impl GeneticMap {
             gw_chr_start_cm += chrlen_cm;
         }
         Ok(Self(v))
+    }
+
+    /// Genetic map of one chromosome (0-based positions and cM within the
+    /// chromosome) from its plink map file listed in the genome info
+    pub fn from_genome_info_chr(ginfo: &GenomeInfo, chrid: usize) -> Result<Self> {
+        let dir = ginfo
+            .map_root
+            .as_ref()
+            .map_or(Path::new("."), |p| Path::new(p));
+        let p = dir.join(&ginfo.gmaps[chrid]);
+        GeneticMap::from_plink_map(&p, ginfo.chromsize[chrid])
+            .attach_with(|| format!("cannot read genetic map {}", p.display()))
     }
 
     pub fn as_slice(&self) -> &[(u32, f32)] {

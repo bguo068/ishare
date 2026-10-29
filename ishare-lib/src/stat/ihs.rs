@@ -13,6 +13,7 @@
 use crate::error::{IshareError, Result};
 use crate::genome::GenomeInfo;
 use crate::genotype::common::GenotypeMatrix;
+use crate::gmap::GeneticMap;
 use crate::vcf::read_vcf_for_genotype_matrix;
 use ahash::AHashSet;
 use error_stack::*;
@@ -190,6 +191,12 @@ pub fn ihh_scan(
             IshareError::Stats
                 .into_report()
                 .attach("number of genetic and physical positions differ")
+        );
+        ensure!(
+            m.windows(2).all(|w| w[0] <= w[1]),
+            IshareError::Stats
+                .into_report()
+                .attach("genetic positions are not sorted")
         );
     }
     let gaps = compute_ihh_gaps(pos, map_pos, params.gap_scale, params.max_gap);
@@ -380,12 +387,32 @@ pub fn count_unphased_hets(p: impl AsRef<Path>) -> Result<usize> {
     Ok(n)
 }
 
+/// cM at `bp` by linear interpolation between map points in f64, as
+/// [GeneticMap::get_cm] (which works in f32): sites are often much closer
+/// than f32 resolves at tens of cM
+fn interpolate_cm(gmap: &GeneticMap, bp: u32) -> f64 {
+    let v = gmap.as_slice();
+    let idx = v.partition_point(|e| e.0 <= bp).saturating_sub(1);
+    let (x1, y1) = (v[idx].0 as f64, v[idx].1 as f64);
+    match v.get(idx + 1) {
+        Some(&(x2, y2)) if bp >= v[idx].0 => {
+            let (x2, y2) = (x2 as f64, y2 as f64);
+            (y1 + (bp as f64 - x1) * (y2 - y1) / (x2 - x1)).clamp(y1, y2)
+        }
+        _ => y1,
+    }
+}
+
 /// iHS for all biallelic SNPs of indexed bcf/vcf files with phased genotypes
 /// (e.g. one file per chromosome), read with [read_vcf_for_genotype_matrix]:
-/// each chromosome is scanned with [ihh_scan] on physical distances, and raw
-/// scores of all sites of all files are standardized together with
-/// [standardize_by_allele_count]. Files with unphased heterozygous genotypes
-/// are rejected.
+/// each chromosome is scanned with [ihh_scan], and raw scores of all sites of
+/// all files are standardized together with [standardize_by_allele_count].
+/// Files with unphased heterozygous genotypes are rejected.
+///
+/// EHH is integrated over physical distances (bp), or with `use_gmap` over
+/// genetic distances (cM) from the chromosomes' genetic maps in `ginfo` (as
+/// scikit-allel's `map_pos`); `params.gap_scale` and `params.max_gap` still
+/// apply to physical distances.
 ///
 /// Sites with minor allele frequency below `drop_maf` are dropped when
 /// reading, so unlike sites below `params.min_maf` they are not used to
@@ -395,6 +422,7 @@ pub fn ihs_from_vcfs(
     paths: &[impl AsRef<Path>],
     ginfo: &GenomeInfo,
     params: &IhsParams,
+    use_gmap: bool,
     drop_maf: f64,
     n_bins: usize,
 ) -> Result<Vec<IhsSite>> {
@@ -427,7 +455,24 @@ pub fn ihs_from_vcfs(
                     p.display()
                 ))
             );
-            let ihh = ihh_scan(&gm, start..end, &gw_pos[start..end], None, params)?;
+            let map_pos = if use_gmap {
+                let gmap = GeneticMap::from_genome_info_chr(ginfo, chrid)?;
+                let chr_start = ginfo.gwstarts[chrid];
+                let cm: Vec<f64> = gw_pos[start..end]
+                    .iter()
+                    .map(|x| interpolate_cm(&gmap, *x - chr_start))
+                    .collect();
+                Some(cm)
+            } else {
+                None
+            };
+            let ihh = ihh_scan(
+                &gm,
+                start..end,
+                &gw_pos[start..end],
+                map_pos.as_deref(),
+                params,
+            )?;
             for (row, x) in (start..end).zip(ihh.iter()) {
                 let (_, chrname, chrpos) = ginfo.to_chr_pos(gw_pos[row]);
                 res.push(IhsSite {
@@ -607,7 +652,7 @@ mod tests {
         let paths: Vec<PathBuf> = (1..=3)
             .map(|i| testdata.join(format!("dir004/ihs_chr{i}.bcf")))
             .collect();
-        let res = ihs_from_vcfs(&paths, &ginfo, &IhsParams::default(), 0.0, 50).unwrap();
+        let res = ihs_from_vcfs(&paths, &ginfo, &IhsParams::default(), false, 0.0, 50).unwrap();
 
         let golden = std::fs::read_to_string(testdata.join("dir004/ihs_allel.tsv")).unwrap();
         let lines: Vec<&str> = golden.lines().skip(1).collect();
@@ -635,8 +680,8 @@ mod tests {
             .map(|i| testdata.join(format!("dir004/ihs_chr{i}.bcf")))
             .collect();
         let params = IhsParams::default();
-        let all = ihs_from_vcfs(&paths, &ginfo, &params, 0.0, 50).unwrap();
-        let kept = ihs_from_vcfs(&paths, &ginfo, &params, 0.1, 50).unwrap();
+        let all = ihs_from_vcfs(&paths, &ginfo, &params, false, 0.0, 50).unwrap();
+        let kept = ihs_from_vcfs(&paths, &ginfo, &params, false, 0.1, 50).unwrap();
         // dir004 has 500 samples, so 1000 haplotypes
         let common = |x: &IhsSite| x.alt_count >= 100 && x.alt_count <= 900;
         let expected: Vec<(&str, u32)> = all
@@ -649,6 +694,49 @@ mod tests {
         assert_eq!(got, expected);
         // without the rare sites, haplotypes extend differently
         assert!(kept.iter().any(|x| x.std.is_finite()));
+    }
+
+    #[test]
+    fn test_ihs_use_gmap() {
+        use std::path::PathBuf;
+
+        let testdata = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata");
+        let ginfo = GenomeInfo::from_toml_file(testdata.join("dir001/genome.toml")).unwrap();
+        let paths: Vec<PathBuf> = (1..=3)
+            .map(|i| testdata.join(format!("dir004/ihs_chr{i}.bcf")))
+            .collect();
+        let params = IhsParams::default();
+        let bp = ihs_from_vcfs(&paths, &ginfo, &params, false, 0.0, 50).unwrap();
+        let cm = ihs_from_vcfs(&paths, &ginfo, &params, true, 0.0, 50).unwrap();
+        // dir001 maps have a constant rate: iHH of both alleles are scaled by
+        // the same factor, which cancels in the score
+        assert_eq!(bp.len(), cm.len());
+        let i = bp.iter().position(|x| x.ihh0.is_finite()).unwrap();
+        let ratio = cm[i].ihh0 / bp[i].ihh0;
+        assert!((ratio - 100.0 / 1_499_999.0).abs() < 1e-9, "{ratio}");
+        for (a, b) in bp.iter().zip(cm.iter()) {
+            assert_eq!((&a.chrom, a.pos), (&b.chrom, b.pos));
+            assert!(
+                (a.std.is_nan() && b.std.is_nan()) || (a.std - b.std).abs() < 1e-6,
+                "{} vs {}",
+                a.std,
+                b.std
+            );
+        }
+    }
+
+    #[test]
+    fn test_interpolate_cm() {
+        let gmap = GeneticMap::from_vec(vec![(0, 0.0), (1000, 1.0), (3000, 5.0)]);
+        assert_eq!(interpolate_cm(&gmap, 0), 0.0);
+        assert_eq!(interpolate_cm(&gmap, 500), 0.5);
+        assert_eq!(interpolate_cm(&gmap, 1000), 1.0);
+        assert_eq!(interpolate_cm(&gmap, 2000), 3.0);
+        assert_eq!(interpolate_cm(&gmap, 3000), 5.0);
+        assert_eq!(interpolate_cm(&gmap, 4000), 5.0);
+        let gmap = GeneticMap::from_vec(vec![(100, 0.5), (200, 1.5)]);
+        assert_eq!(interpolate_cm(&gmap, 50), 0.5);
+        assert!((interpolate_cm(&gmap, 101) - 0.51).abs() < 1e-12);
     }
 
     #[test]

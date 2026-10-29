@@ -161,6 +161,17 @@ def test_ihs_matches_scikit_allel(genome):
     assert (res["GwPos"][chr2] == res["Position"][chr2] - 1 + 1_500_000).all()
 
 
+def test_ihs_use_gmap(genome):
+    ginfo, _ = genome
+    files = [str(DIR004 / f"ihs_chr{i}.bcf") for i in (1, 2, 3)]
+    bp = isharepy.ihs(ginfo, files)
+    cm = isharepy.ihs(ginfo, files, use_gmap=True)
+    # dir001 maps have a constant rate, which cancels in the score
+    ok = np.isfinite(bp["Ihh0"])
+    assert np.allclose(cm["Ihh0"][ok] / bp["Ihh0"][ok], 100 / 1_499_999)
+    assert np.allclose(cm["StdIHS"], bp["StdIHS"], atol=1e-6, equal_nan=True)
+
+
 def test_adjust_pvalues():
     p = [0.01, 0.04, 0.03, 0.2, 0.001]
     assert np.allclose(isharepy.adjust_pvalues(p, "bonferroni"), [0.05, 0.2, 0.15, 1.0, 0.005])
