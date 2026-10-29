@@ -67,8 +67,9 @@ on neutral simulations this removes many peaks, so consider
 
 - **Command Line Tool:** `ibdutils`
 - **Python Package (work in progress):** `isharepy` for IBD-related classes,
-  including the IBD filtering steps (`Ibd.find_peaks`, `Ibd.remove_peaks`, ...)
-  and `ihs` (see `ishare-py/isharepy.pyi`).
+  including the IBD filtering steps (`Ibd.find_peaks`, `Ibd.remove_peaks`,
+  `Ibd.write_ibdne_input`, `Ibd.get_total_ibd_matrix`, ...) and `ihs` (see
+  `ishare-py/isharepy.pyi`).
 
 ## Ancestry-Specific IBD 
 
