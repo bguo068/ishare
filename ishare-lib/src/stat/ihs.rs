@@ -330,6 +330,36 @@ pub fn pvalue(std_score: f64) -> f64 {
     }
 }
 
+/// Multiple testing correction of p-values
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum PvalueCorrection {
+    None,
+    Bonferroni,
+    /// Benjamini-Hochberg false discovery rate
+    FdrBh,
+}
+
+/// Adjusted p-values as statsmodels `multipletests(p, method)[1]` for
+/// `bonferroni` and `fdr_bh`
+pub fn adjust_pvalues(p: &[f64], method: PvalueCorrection) -> Vec<f64> {
+    let n = p.len() as f64;
+    match method {
+        PvalueCorrection::None => p.to_vec(),
+        PvalueCorrection::Bonferroni => p.iter().map(|x| (x * n).min(1.0)).collect(),
+        PvalueCorrection::FdrBh => {
+            let mut order: Vec<usize> = (0..p.len()).collect();
+            order.sort_by(|a, b| p[*a].total_cmp(&p[*b]));
+            let mut out = vec![0.0; p.len()];
+            let mut running_min = 1.0f64;
+            for (rank, i) in order.iter().enumerate().rev() {
+                running_min = running_min.min(p[*i] * n / (rank + 1) as f64);
+                out[*i] = running_min;
+            }
+            out
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +516,17 @@ mod tests {
             assert_close(std[i], f[4].parse().unwrap(), "standardized iHS");
             assert_close(pvalue(std[i]), f[5].parse().unwrap(), "p-value");
         }
+    }
+
+    #[test]
+    fn test_adjust_pvalues_matches_statsmodels() {
+        let p = [0.01, 0.04, 0.03, 0.2, 0.001];
+        let close = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-12);
+        let bonf = adjust_pvalues(&p, PvalueCorrection::Bonferroni);
+        assert!(close(&bonf, &[0.05, 0.2, 0.15, 1.0, 0.005]));
+        let bh = adjust_pvalues(&p, PvalueCorrection::FdrBh);
+        assert!(close(&bh, &[0.025, 0.05, 0.05, 0.2, 0.005]));
+        assert_eq!(adjust_pvalues(&p, PvalueCorrection::None), p.to_vec());
     }
 
     #[test]

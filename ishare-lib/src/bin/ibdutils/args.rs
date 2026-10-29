@@ -1,4 +1,5 @@
 use clap::{Args, Parser, Subcommand};
+use ishare::stat::ihs::PvalueCorrection;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -209,13 +210,20 @@ pub enum Commands {
         #[arg(short = 'i', long, required = true)]
         ibd_dir: PathBuf,
         /// iHS tables from `bcftk ihs`; every site with a standardized iHS
-        /// is a selection test hit (as in ibdfilter), unless --ihs-max-pvalue
-        /// is given
+        /// is a selection test hit (as in ibdfilter), unless --ihs-alpha is
+        /// given
         #[arg(long)]
         ihs: Vec<PathBuf>,
-        /// Only count iHS sites with p-value below this value as hits
+        /// Only count iHS sites with p-value (adjusted by --ihs-correction
+        /// over all --ihs sites) below this value as hits, as Python ibdutils'
+        /// filter_peaks_by_ihs. On ibdfilter's neutral simulations, counting
+        /// every site removes ~40% of peaks; Bonferroni-adjusted p < 0.05
+        /// removes none.
         #[arg(long)]
-        ihs_max_pvalue: Option<f64>,
+        ihs_alpha: Option<f64>,
+        /// Multiple testing correction of iHS p-values for --ihs-alpha
+        #[arg(long, value_enum, default_value_t = PvalueCorrection::None)]
+        ihs_correction: PvalueCorrection,
         /// Tab-separated tables of other selection test hits (e.g.
         /// significant XiR,s sites) with a header and `Chromosome` and
         /// 1-based `Position` columns; every row is a hit

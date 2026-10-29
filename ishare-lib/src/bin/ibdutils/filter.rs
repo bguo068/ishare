@@ -8,6 +8,7 @@ use ishare::{
     gmap::GeneticMap,
     indiv::*,
     share::ibd::filter::{self as flt, IbdPeak},
+    stat::ihs::{adjust_pvalues, PvalueCorrection},
     utils::path::output_from_prefix,
 };
 use log::*;
@@ -22,7 +23,8 @@ pub fn main_filter(args: &Commands) -> Result<()> {
         fmt,
         ibd_dir,
         ihs,
-        ihs_max_pvalue,
+        ihs_alpha,
+        ihs_correction,
         hits: hits_tables,
         min_cm,
         relatedness_threshold,
@@ -80,12 +82,30 @@ pub fn main_filter(args: &Commands) -> Result<()> {
         let pairs_orig =
             pair_totals.then(|| flt::pair_total_ibd(&segs, &gmap, *min_cm, *pair_min_total_cm));
 
-        let mut hits = vec![];
+        let mut ihs_sites = vec![];
         for p in ihs {
-            read_hits(p, true, *ihs_max_pvalue, &ginfo, &mut hits)?;
+            ihs_sites.extend(read_sites(p, true, &ginfo)?);
         }
+        let mut hits: Vec<u32> = match ihs_alpha {
+            Some(alpha) => {
+                let pvalues: Vec<f64> = ihs_sites.iter().map(|x| x.1).collect();
+                let padj = adjust_pvalues(&pvalues, *ihs_correction);
+                ihs_sites
+                    .iter()
+                    .zip(padj)
+                    .filter(|(_, q)| *q < *alpha)
+                    .map(|(x, _)| x.0)
+                    .collect()
+            }
+            None => {
+                if *ihs_correction != PvalueCorrection::None {
+                    warn!("--ihs-correction is ignored without --ihs-alpha");
+                }
+                ihs_sites.iter().map(|x| x.0).collect()
+            }
+        };
         for p in hits_tables {
-            read_hits(p, false, None, &ginfo, &mut hits)?;
+            hits.extend(read_sites(p, false, &ginfo)?.into_iter().map(|x| x.0));
         }
         // a site reported by more than one table is one hit
         hits.sort_unstable();
@@ -148,17 +168,12 @@ pub fn main_filter(args: &Commands) -> Result<()> {
     Ok(())
 }
 
-/// Append genome-wide positions of selection test hits from a tab-separated
-/// table with a header and `Chromosome` and (1-based) `Position` columns.
-/// For iHS tables from `bcftk ihs` (`is_ihs`), only sites with a standardized
-/// score count, and only those with p-value below `max_pvalue` if given.
-fn read_hits(
-    p: &Path,
-    is_ihs: bool,
-    max_pvalue: Option<f64>,
-    ginfo: &GenomeInfo,
-    hits: &mut Vec<u32>,
-) -> Result<()> {
+/// Sites of a tab-separated table with a header and `Chromosome` and
+/// (1-based) `Position` columns, as (genome-wide position, p-value). For iHS
+/// tables from `bcftk ihs` (`is_ihs`), only sites with a standardized score are
+/// returned, with their `PValue`; otherwise every row is returned with a NaN
+/// p-value.
+fn read_sites(p: &Path, is_ihs: bool, ginfo: &GenomeInfo) -> Result<Vec<(u32, f64)>> {
     let text = std::fs::read_to_string(p)
         .change_context(IbdUtilsError::Input)
         .attach_with(|| format!("cannot read selection test hits from {}", p.display()))?;
@@ -176,6 +191,7 @@ fn read_hits(
         true => Some((col("StdIHS")?, col("PValue")?)),
         false => None,
     };
+    let mut sites = vec![];
     for line in lines {
         let f: Vec<&str> = line.split('\t').collect();
         let parse = |i: usize| {
@@ -183,19 +199,15 @@ fn read_hits(
                 .ok_or(IbdUtilsError::Input)
                 .attach_with(|| format!("missing field in line: {line}"))
         };
+        let mut pvalue = f64::NAN;
         if let Some((c_std, c_pval)) = ihs_cols {
             let std: f64 = parse(c_std)?.parse().change_context(IbdUtilsError::Input)?;
             if std.is_nan() {
                 continue;
             }
-            if let Some(max_pvalue) = max_pvalue {
-                let pval: f64 = parse(c_pval)?
-                    .parse()
-                    .change_context(IbdUtilsError::Input)?;
-                if pval >= max_pvalue {
-                    continue;
-                }
-            }
+            pvalue = parse(c_pval)?
+                .parse()
+                .change_context(IbdUtilsError::Input)?;
         }
         let chrom = parse(c_chrom)?;
         let chrid = *ginfo
@@ -210,9 +222,9 @@ fn read_hits(
                 .into_report()
                 .attach(format!("position out of chromosome range in line: {line}"))
         );
-        hits.push(ginfo.to_gw_pos(chrid, pos - 1));
+        sites.push((ginfo.to_gw_pos(chrid, pos - 1), pvalue));
     }
-    Ok(())
+    Ok(sites)
 }
 
 fn create_output(prefix: &Path, suffix: &str) -> Result<std::io::BufWriter<std::fs::File>> {
@@ -339,7 +351,8 @@ mod tests {
             fmt: "tskibd".to_owned(),
             ibd_dir: testdata().join("dir001/ibd_tskibd"),
             ihs,
-            ihs_max_pvalue: None,
+            ihs_alpha: None,
+            ihs_correction: PvalueCorrection::None,
             hits,
             min_cm: 2.0,
             relatedness_threshold: 0.5,
@@ -376,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn test_read_hits() {
+    fn test_read_sites() {
         let ginfo = GenomeInfo::from_toml_file(testdata().join("dir001/genome.toml")).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("ihs.tsv");
@@ -388,21 +401,18 @@ mod tests {
              chr3\t20\t0.1\t0.9\n",
         )
         .unwrap();
-        let mut hits = vec![];
-        read_hits(&p, true, None, &ginfo, &mut hits).unwrap();
-        assert_eq!(hits, vec![1_500_000, 3_000_019]);
-        hits.clear();
-        read_hits(&p, true, Some(0.05), &ginfo, &mut hits).unwrap();
-        assert_eq!(hits, vec![1_500_000]);
+        // iHS tables: only sites with a standardized score
+        let sites = read_sites(&p, true, &ginfo).unwrap();
+        assert_eq!(sites, vec![(1_500_000, 0.01), (3_000_019, 0.9)]);
         // as a plain hits table, every row counts
-        hits.clear();
-        read_hits(&p, false, None, &ginfo, &mut hits).unwrap();
-        assert_eq!(hits.len(), 3);
+        let sites = read_sites(&p, false, &ginfo).unwrap();
+        assert_eq!(sites.len(), 3);
+        assert!(sites.iter().all(|x| x.1.is_nan()));
 
         std::fs::write(&p, "Chromosome\tPosition\nchr1\t1500001\n").unwrap();
-        assert!(read_hits(&p, false, None, &ginfo, &mut hits).is_err());
+        assert!(read_sites(&p, false, &ginfo).is_err());
         std::fs::write(&p, "Chromosome\tPosition\nchrX\t1\n").unwrap();
-        assert!(read_hits(&p, false, None, &ginfo, &mut hits).is_err());
+        assert!(read_sites(&p, false, &ginfo).is_err());
     }
 
     /// hits from --hits alone: only the peak containing a hit is removed
