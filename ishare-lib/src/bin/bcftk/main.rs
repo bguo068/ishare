@@ -17,6 +17,7 @@ pub mod args;
 pub mod calcfws;
 pub mod dropindel;
 pub mod filtmiss;
+pub mod ihs;
 pub mod utils;
 
 use args::{Cli, Commands};
@@ -40,6 +41,7 @@ fn main_entry() -> Result<()> {
             args @ Commands::Dropindel { .. } => {
                 dropindel::main_dropindel(args).attach("bcftk dropindel")?
             }
+            args @ Commands::Ihs { .. } => ihs::main_ihs(args).attach("bcftk ihs")?,
         },
         None => {
             eprintln!("\nUse '-h  or [subcommand] -h' to show help message");

@@ -59,4 +59,50 @@ pub enum Commands {
         #[arg(short = 'I', long)]
         max_total_nonsnp_afreq: Option<f64>,
     },
+
+    /// Calculate standardized iHS (integrated haplotype score) from phased
+    /// genotypes of biallelic SNPs, following scikit-allel `ihs` and
+    /// `standardize_by_allele_count`. Distances between sites are physical.
+    Ihs {
+        /// Indexed bcf/vcf files (e.g. one per chromosome). Raw scores are
+        /// standardized across all sites of all files.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+
+        /// Path to genome info toml file; its chromosome names must match the
+        /// bcf/vcf contigs
+        #[arg(short = 'g', long, required = true)]
+        genome_info: PathBuf,
+
+        /// Stop integrating EHH once it drops to or below this value
+        #[arg(long, default_value_t = 0.05)]
+        min_ehh: f64,
+
+        /// Sites with minor allele frequency below this value get no score but
+        /// are still used to extend haplotypes
+        #[arg(long, default_value_t = 0.05)]
+        min_maf: f64,
+
+        /// Report scores whose EHH does not decay below --min-ehh before the
+        /// chromosome ends
+        #[arg(long, default_value_t = false)]
+        include_edges: bool,
+
+        /// Rescale distances between sites farther apart than this many bp
+        /// (0 disables)
+        #[arg(long, default_value_t = 20_000)]
+        gap_scale: u32,
+
+        /// No score if EHH spans a gap larger than this many bp (0 disables)
+        #[arg(long, default_value_t = 200_000)]
+        max_gap: u32,
+
+        /// Number of alternate allele count bins for standardization
+        #[arg(long, default_value_t = 50)]
+        n_bins: usize,
+
+        /// Output table. If not provided, will use `out_ihs.tsv` as filename
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
 }

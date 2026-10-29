@@ -1,0 +1,497 @@
+//! Integrated haplotype score (iHS) following scikit-allel 1.3.13
+//! (`allel.ihs`, `allel.stats.selection.compute_ihh_gaps` and
+//! `allel.standardize_by_allele_count`).
+//!
+//! scikit-allel scans pairwise shared suffix lengths; here extended haplotype
+//! homozygosity (EHH) among the carriers of an allele is computed by splitting
+//! haplotype clusters site by site away from the core site. Both count the same
+//! number of identical carrier pairs at each step, and the integrated
+//! haplotype homozygosity (iHH) is accumulated in the same order, so results
+//! match scikit-allel. Genotypes come from a haplotype-level
+//! [GenotypeMatrix] (rows are sites, columns are haplotypes, `true` is the
+//! alternate allele), so there is no missing data.
+use crate::error::{IshareError, Result};
+use crate::genotype::common::GenotypeMatrix;
+use error_stack::*;
+use rayon::prelude::*;
+use statrs::distribution::{ChiSquared, ContinuousCDF};
+use std::ops::Range;
+
+/// Parameters of `allel.ihs`
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IhsParams {
+    /// Stop integrating once EHH drops to or below this value
+    pub min_ehh: f64,
+    /// Sites with minor allele frequency below this value get no score
+    /// (they are still used when extending haplotypes from other sites)
+    pub min_maf: f64,
+    /// Report scores whose EHH does not decay below `min_ehh` before the
+    /// first or last site of the chromosome
+    pub include_edges: bool,
+    /// Rescale distances between sites farther apart than this many bp
+    pub gap_scale: Option<u32>,
+    /// No score if EHH spans a gap larger than this many bp
+    pub max_gap: Option<u32>,
+}
+
+impl Default for IhsParams {
+    fn default() -> Self {
+        Self {
+            min_ehh: 0.05,
+            min_maf: 0.05,
+            include_edges: false,
+            gap_scale: Some(20_000),
+            max_gap: Some(200_000),
+        }
+    }
+}
+
+/// Integrated haplotype homozygosity of the reference (`ihh0`) and alternate
+/// (`ihh1`) alleles at a site; NaN when not computable
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ihh {
+    pub ihh0: f64,
+    pub ihh1: f64,
+}
+
+impl Ihh {
+    /// unstandardized iHS: ln(iHH1 / iHH0)
+    pub fn score(&self) -> f64 {
+        (self.ihh1 / self.ihh0).ln()
+    }
+}
+
+/// Distances between adjacent sites (length `pos.len() - 1`), as
+/// `compute_ihh_gaps` without an accessibility mask: `map_pos` defaults to
+/// `pos`; a gap whose physical distance is larger than `gap_scale` is scaled by
+/// `gap_scale / physical distance`; a gap whose physical distance is larger
+/// than `max_gap` is set to -1.
+pub fn compute_ihh_gaps(
+    pos: &[u32],
+    map_pos: Option<&[f64]>,
+    gap_scale: Option<u32>,
+    max_gap: Option<u32>,
+) -> Vec<f64> {
+    let n = pos.len().saturating_sub(1);
+    let mut gaps = Vec::with_capacity(n);
+    for i in 0..n {
+        let physical_gap = pos[i + 1] - pos[i];
+        let mut gap = match map_pos {
+            Some(m) => m[i + 1] - m[i],
+            None => physical_gap as f64,
+        };
+        if let Some(gap_scale) = gap_scale.filter(|x| *x > 0) {
+            if physical_gap > gap_scale {
+                gap *= gap_scale as f64 / physical_gap as f64;
+            }
+        }
+        if let Some(max_gap) = max_gap.filter(|x| *x > 0) {
+            if physical_gap > max_gap {
+                gap = -1.0;
+            }
+        }
+        gaps.push(gap);
+    }
+    gaps
+}
+
+/// iHH in one direction from the core site, for the haplotypes in `carriers`
+/// (all carrying the same allele at the core site).
+///
+/// `others` yields `(row, gap)` for the sites visited in order moving away from
+/// the core site, where `gap` is the distance between that site and the
+/// previously visited one.
+fn ihh_one_direction(
+    gm: &GenotypeMatrix,
+    carriers: &[u32],
+    others: impl Iterator<Item = (usize, f64)>,
+    params: &IhsParams,
+) -> f64 {
+    let n = carriers.len() as u64;
+    let n_pairs = n * n.saturating_sub(1) / 2;
+    if n_pairs == 0 {
+        return f64::NAN;
+    }
+    let pairs = |k: usize| (k * (k - 1) / 2) as u64;
+
+    let mut ihh = 0.0;
+    let mut ehh_prv = 1.0;
+    if ehh_prv <= params.min_ehh {
+        return 0.0;
+    }
+    let mut clusters: Vec<Vec<u32>> = vec![carriers.to_vec()];
+    let mut next: Vec<Vec<u32>> = vec![];
+    for (row, gap) in others {
+        let alleles = gm.get_row(row);
+        next.clear();
+        let mut n_pairs_ident = 0u64;
+        for cluster in clusters.iter() {
+            let (a1, a0): (Vec<u32>, Vec<u32>) =
+                cluster.iter().partition(|h| alleles[**h as usize]);
+            for c in [a0, a1] {
+                // clusters of one haplotype have no pairs and can not grow again
+                if c.len() >= 2 {
+                    n_pairs_ident += pairs(c.len());
+                    next.push(c);
+                }
+            }
+        }
+        std::mem::swap(&mut clusters, &mut next);
+
+        let ehh_cur = n_pairs_ident as f64 / n_pairs as f64;
+        if gap < 0.0 {
+            return f64::NAN;
+        }
+        ihh += gap * (ehh_cur + ehh_prv) / 2.0;
+        if ehh_cur <= params.min_ehh {
+            return ihh;
+        }
+        ehh_prv = ehh_cur;
+    }
+    if params.include_edges {
+        ihh
+    } else {
+        f64::NAN
+    }
+}
+
+/// iHH of both alleles for each site of one chromosome.
+///
+/// `rows` are the (contiguous, position-sorted) rows of `gm` for the
+/// chromosome and `pos` their physical positions; `map_pos` optionally gives
+/// genetic positions used as distances instead of `pos`.
+pub fn ihh_scan(
+    gm: &GenotypeMatrix,
+    rows: Range<usize>,
+    pos: &[u32],
+    map_pos: Option<&[f64]>,
+    params: &IhsParams,
+) -> Result<Vec<Ihh>> {
+    ensure!(
+        rows.len() == pos.len(),
+        IshareError::Stats
+            .into_report()
+            .attach("number of rows and positions differ")
+    );
+    ensure!(
+        pos.windows(2).all(|w| w[0] <= w[1]),
+        IshareError::Stats
+            .into_report()
+            .attach("positions are not sorted")
+    );
+    if let Some(m) = map_pos {
+        ensure!(
+            m.len() == pos.len(),
+            IshareError::Stats
+                .into_report()
+                .attach("number of genetic and physical positions differ")
+        );
+    }
+    let gaps = compute_ihh_gaps(pos, map_pos, params.gap_scale, params.max_gap);
+    let first = rows.start;
+    let last = rows.end;
+
+    let res = rows
+        .clone()
+        .into_par_iter()
+        .map(|core| {
+            let alleles = gm.get_row(core);
+            let mut carriers = [vec![], vec![]];
+            for (h, a) in alleles.iter().by_vals().enumerate() {
+                carriers[a as usize].push(h as u32);
+            }
+            let (c0, c1) = (carriers[0].len(), carriers[1].len());
+            let maf = if c0 < c1 {
+                c0 as f64 / (c0 + c1) as f64
+            } else {
+                c1 as f64 / (c0 + c1) as f64
+            };
+            if maf < params.min_maf {
+                return Ihh {
+                    ihh0: f64::NAN,
+                    ihh1: f64::NAN,
+                };
+            }
+            let ihh = |carriers: &[u32]| {
+                // toward the first site; gaps[i] is between rows first+i and first+i+1
+                let up = (first..core).rev().map(|r| (r, gaps[r - first]));
+                // toward the last site
+                let down = (core + 1..last).map(|r| (r, gaps[r - first - 1]));
+                ihh_one_direction(gm, carriers, up, params)
+                    + ihh_one_direction(gm, carriers, down, params)
+            };
+            Ihh {
+                ihh0: ihh(&carriers[0]),
+                ihh1: ihh(&carriers[1]),
+            }
+        })
+        .collect();
+    Ok(res)
+}
+
+/// Bin edges such that each bin holds roughly the same number of values, as
+/// `allel.stats.selection.make_similar_sized_bins`
+pub fn make_similar_sized_bins(x: &[u32], n: usize) -> Result<Vec<u32>> {
+    let mut y = x.to_vec();
+    y.sort_unstable();
+    let step = y.len().checked_div(n).unwrap_or(0);
+    ensure!(
+        step > 0,
+        IshareError::Stats
+            .into_report()
+            .attach(format!("too few values ({}) for {n} bins", y.len()))
+    );
+    let mut bins = vec![y[0]];
+    for v in y.iter().skip(step).step_by(step) {
+        if *v > *bins.last().unwrap_or(&y[0]) {
+            bins.push(*v);
+        }
+    }
+    if let Some(last) = bins.last_mut() {
+        *last = y[y.len() - 1];
+    }
+    Ok(bins)
+}
+
+/// Standardize scores within alternate allele count bins, as
+/// `allel.standardize_by_allele_count(score, aac, n_bins=n_bins)`: bins are
+/// built from sites with a non-NaN score; each score is centred by its bin's
+/// mean and scaled by its bin's population standard deviation. Sites not
+/// assigned to any bin get NaN.
+pub fn standardize_by_allele_count(score: &[f64], aac: &[u32], n_bins: usize) -> Result<Vec<f64>> {
+    ensure!(
+        score.len() == aac.len(),
+        IshareError::Stats
+            .into_report()
+            .attach("number of scores and allele counts differ")
+    );
+    let aac_nonan: Vec<u32> = score
+        .iter()
+        .zip(aac.iter())
+        .filter(|(s, _)| !s.is_nan())
+        .map(|(_, a)| *a)
+        .collect();
+    let mut out = vec![f64::NAN; score.len()];
+    if aac_nonan.is_empty() {
+        return Ok(out);
+    }
+    let bins = make_similar_sized_bins(&aac_nonan, n_bins)?;
+    if bins.len() < 2 {
+        return Ok(out);
+    }
+    let nbins = bins.len() - 1;
+
+    // per-bin mean and std as scipy.stats.binned_statistic: [left, right)
+    // except the last bin, which also includes its right edge
+    let mut values = vec![vec![]; nbins];
+    for (s, a) in score.iter().zip(aac.iter()) {
+        if s.is_nan() {
+            continue;
+        }
+        let i = (bins.partition_point(|b| *b <= *a) - 1).min(nbins - 1);
+        values[i].push(*s);
+    }
+    let stats: Vec<(f64, f64)> = values
+        .iter()
+        .map(|v| {
+            let n = v.len() as f64;
+            let mean = v.iter().sum::<f64>() / n;
+            let var = v.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n;
+            (mean, var.sqrt())
+        })
+        .collect();
+
+    // apply to every site, as standardize_by_allele_count assigns sites to bins
+    for (i, (s, a)) in score.iter().zip(aac.iter()).enumerate() {
+        let a = *a;
+        let ibin = (0..nbins).find(|k| {
+            let (x1, x2) = (bins[*k], bins[*k + 1]);
+            if *k == 0 {
+                a < x2
+            } else if *k == nbins - 1 {
+                a >= x1
+            } else {
+                (a >= x1) && (a < x2)
+            }
+        });
+        if let Some(k) = ibin {
+            let (m, sd) = stats[k];
+            out[i] = (s - m) / sd;
+        }
+    }
+    Ok(out)
+}
+
+/// Two-sided p-value of a standardized score: 1 - chi2.cdf(z^2, df=1)
+pub fn pvalue(std_score: f64) -> f64 {
+    match ChiSquared::new(1.0) {
+        Ok(d) => 1.0 - d.cdf(std_score * std_score),
+        Err(_) => f64::NAN,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matrix(rows: &[&[u8]]) -> GenotypeMatrix {
+        let mut gm = GenotypeMatrix::new(rows[0].len());
+        for r in rows {
+            gm.extend_gt_calls(r.iter().map(|a| *a == 1));
+        }
+        gm
+    }
+
+    #[test]
+    fn test_compute_ihh_gaps() {
+        let pos = [100, 200, 30_200, 300_000];
+        let gaps = compute_ihh_gaps(&pos, None, Some(20_000), Some(200_000));
+        assert_eq!(gaps[0], 100.0);
+        // 30000 bp gap scaled by 20000 / 30000
+        assert!((gaps[1] - 20_000.0).abs() < 1e-9);
+        assert_eq!(gaps[2], -1.0);
+
+        let gaps = compute_ihh_gaps(&pos, Some(&[0.0, 0.5, 1.0, 2.0]), None, None);
+        assert_eq!(gaps, vec![0.5, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn test_ihh_by_hand() {
+        // core at row 1; carriers of allele 0 at the core: haplotypes 0, 1, 2
+        //               h0 h1 h2 h3 h4
+        let gm = matrix(&[
+            &[0, 0, 1, 1, 1], // row 0: splits {0,1,2} into {0,1},{2}: EHH 1/3
+            &[0, 0, 0, 1, 1], // row 1: core
+            &[0, 1, 1, 0, 0], // row 2: splits {0,1,2} into {0},{1,2}: EHH 1/3
+            &[1, 0, 0, 0, 1], // row 3: splits {1,2} into {1,2}: EHH 1/3
+        ]);
+        let pos = [0, 10, 30, 60];
+        let params = IhsParams {
+            min_ehh: 0.5,
+            min_maf: 0.0,
+            include_edges: false,
+            gap_scale: None,
+            max_gap: None,
+        };
+        let res = ihh_scan(&gm, 0..4, &pos, None, &params).unwrap();
+        // upstream: 10 * (1/3 + 1) / 2; downstream: 20 * (1/3 + 1) / 2
+        let expected = 10.0 * (1.0 / 3.0 + 1.0) / 2.0 + 20.0 * (1.0 / 3.0 + 1.0) / 2.0;
+        assert!((res[1].ihh0 - expected).abs() < 1e-12);
+        // alternate carriers h3, h4 stay together upstream until row 0 ends the
+        // chromosome without EHH decaying: NaN without include_edges
+        assert!(res[1].ihh1.is_nan());
+        // first site: nothing upstream, so EHH can not decay there
+        assert!(res[0].ihh0.is_nan());
+
+        let params = IhsParams {
+            include_edges: true,
+            ..params
+        };
+        let res = ihh_scan(&gm, 0..4, &pos, None, &params).unwrap();
+        // allele 1 carriers {3,4}: row 0 keeps them together (EHH 1, 10 bp);
+        // downstream row 2 keeps them (EHH 1, 20 bp), row 3 splits (EHH 0, 30 bp)
+        let expected = 10.0 + 20.0 + 30.0 * 0.5;
+        assert!((res[1].ihh1 - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_ihh_min_maf_and_large_gap() {
+        let gm = matrix(&[&[0, 0, 1, 1], &[0, 0, 0, 1], &[0, 1, 0, 1], &[1, 0, 1, 0]]);
+        let params = IhsParams {
+            min_ehh: 0.05,
+            min_maf: 0.3,
+            include_edges: true,
+            gap_scale: None,
+            max_gap: Some(1000),
+        };
+        let res = ihh_scan(&gm, 0..4, &[0, 10, 20, 5000], None, &params).unwrap();
+        // row 1 has maf 0.25 < 0.3
+        assert!(res[1].ihh0.is_nan() && res[1].ihh1.is_nan());
+        // row 2 alleles extend to row 3 across a gap over max_gap
+        assert!(res[2].ihh0.is_nan());
+    }
+
+    #[test]
+    fn test_make_similar_sized_bins() {
+        let x: Vec<u32> = (0..10).collect();
+        assert_eq!(make_similar_sized_bins(&x, 3).unwrap(), vec![0, 3, 6, 9]);
+        // repeated values do not create empty bins
+        let x = [1, 1, 1, 1, 2, 5];
+        assert_eq!(make_similar_sized_bins(&x, 3).unwrap(), vec![1, 5]);
+        assert!(make_similar_sized_bins(&[1, 2], 3).is_err());
+    }
+
+    #[test]
+    fn test_standardize_by_allele_count() {
+        let score = [1.0, 3.0, f64::NAN, 10.0, 20.0, 30.0];
+        let aac = [1, 1, 1, 5, 5, 6];
+        // bins from non-NaN aac [1,1,5,5,6] with n=2: step 2 -> [1, 5, 6]
+        let res = standardize_by_allele_count(&score, &aac, 2).unwrap();
+        // bin [1,5): mean 2 std 1
+        assert_eq!(res[0], -1.0);
+        assert_eq!(res[1], 1.0);
+        assert!(res[2].is_nan());
+        // last bin [5,6]: values 10,20,30: mean 20, population std sqrt(200/3)
+        let sd = (200.0f64 / 3.0).sqrt();
+        assert!((res[3] - (-10.0 / sd)).abs() < 1e-12);
+        assert!((res[5] - (10.0 / sd)).abs() < 1e-12);
+    }
+
+    fn assert_close(a: f64, b: f64, what: &str) {
+        let ok = (a.is_nan() && b.is_nan()) || (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+        assert!(ok, "{what}: {a} vs {b}");
+    }
+
+    /// compare with scikit-allel outputs in testdata/dir004 (see make_golden.py)
+    #[test]
+    fn test_ihs_matches_scikit_allel() {
+        use crate::genome::GenomeInfo;
+        use crate::vcf::read_vcf_for_genotype_matrix;
+        use ahash::AHashSet;
+        use std::path::PathBuf;
+
+        let testdata = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata");
+        let ginfo = GenomeInfo::from_toml_file(testdata.join("dir001/genome.toml")).unwrap();
+        let params = IhsParams::default();
+
+        let mut chrom_pos = vec![];
+        let mut aac = vec![];
+        let mut raw = vec![];
+        for i in 1..=3 {
+            let p = testdata.join(format!("dir004/ihs_chr{i}.bcf"));
+            let (sites, _inds, gm) =
+                read_vcf_for_genotype_matrix(&AHashSet::new(), &ginfo, &p, 0.0, None).unwrap();
+            let pos = sites.get_gw_pos_slice();
+            let ihh = ihh_scan(&gm, 0..gm.nrows(), pos, None, &params).unwrap();
+            for (row, (p, x)) in pos.iter().zip(ihh.iter()).enumerate() {
+                let (_, chrname, chrpos) = ginfo.to_chr_pos(*p);
+                chrom_pos.push((chrname.to_owned(), chrpos + 1));
+                aac.push(gm.get_row(row).count_ones() as u32);
+                raw.push(x.score());
+            }
+        }
+        let std = standardize_by_allele_count(&raw, &aac, 50).unwrap();
+
+        let golden = std::fs::read_to_string(testdata.join("dir004/ihs_allel.tsv")).unwrap();
+        let lines: Vec<&str> = golden.lines().skip(1).collect();
+        assert_eq!(lines.len(), raw.len());
+        for (i, line) in lines.iter().enumerate() {
+            let f: Vec<&str> = line.split('\t').collect();
+            assert_eq!(
+                (f[0], f[1].parse::<u32>().unwrap()),
+                (chrom_pos[i].0.as_str(), chrom_pos[i].1)
+            );
+            assert_eq!(f[2].parse::<u32>().unwrap(), aac[i]);
+            assert_close(raw[i], f[3].parse().unwrap(), "raw iHS");
+            assert_close(std[i], f[4].parse().unwrap(), "standardized iHS");
+            assert_close(pvalue(std[i]), f[5].parse().unwrap(), "p-value");
+        }
+    }
+
+    #[test]
+    fn test_pvalue() {
+        assert!((pvalue(0.0) - 1.0).abs() < 1e-12);
+        // two-sided normal p-value at 1.959964 is 0.05
+        assert!((pvalue(1.959964) - 0.05).abs() < 1e-6);
+    }
+}
