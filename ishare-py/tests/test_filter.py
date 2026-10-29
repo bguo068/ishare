@@ -68,12 +68,33 @@ def test_prune_and_coverage(ibd):
 
 def test_pair_total_ibd(ibd):
     ibd.remove_short_segments(2.0)
-    pairs = ibd.get_pair_total_ibd(2.0, 2.0)
+    pairs = ibd.get_pair_total_ibd(min_seg_cm=2.0, min_total_cm=2.0)
     golden = pd.read_csv(DIR004 / "pairs_pruned.tsv.gz", sep="\t")
     assert (pairs["Index1"] == golden.id1).all()
     assert (pairs["Index2"] == golden.id2).all()
     assert np.allclose(pairs["TotalCm"], golden.total_cm, atol=1e-3)
     assert pairs["Id1"][0] == str(golden.id1[0])
+
+
+def test_total_ibd_matrix(ibd):
+    ibd.remove_short_segments(2.0)
+    mat = ibd.get_total_ibd_matrix(min_seg_cm=2.0, min_total_cm=2.0)
+    names, m = mat["Samples"], mat["Matrix"]
+    assert names == [str(i) for i in range(1000)]
+    assert m.shape == (1000, 1000)
+    assert np.allclose(m, m.T) and (np.diag(m) == 0).all()
+    golden = pd.read_csv(DIR004 / "pairs_pruned.tsv.gz", sep="\t")
+    assert np.allclose(m[golden.id1, golden.id2], golden.total_cm, atol=1e-3)
+    assert (m > 0).sum() == 2 * len(golden)
+
+    # after removing peaks, over the same samples
+    hits = np.loadtxt(DIR004 / "peaks_hits.txt", dtype=np.uint32)
+    ibd.remove_peaks(*peaks_to_remove(ibd.find_peaks(150, hits)))
+    m2 = ibd.get_total_ibd_matrix(min_seg_cm=2.0, min_total_cm=2.0, samples=names)["Matrix"]
+    assert m2.shape == m.shape
+    assert ((m2 <= m + 1e-6) | (m == 0)).all()
+    with pytest.raises(ValueError):
+        ibd.get_total_ibd_matrix(samples=["no_such_sample"])
 
 
 def test_peaks_and_removal(ibd):

@@ -159,13 +159,36 @@ class Ibd:
         """
         ...
     def get_pair_total_ibd(
-        self, min_seg_cm: float = 0.0, min_total_cm: float = 0.0
+        self,
+        min_seg_cm: float | None = None,
+        max_seg_cm: float | None = None,
+        min_total_cm: float | None = None,
+        max_total_cm: float | None = None,
     ) -> Dict[str, Any]:
         """
-        Total IBD (cM) of each sample pair over segments of at least
-        `min_seg_cm`, leaving out pairs below `min_total_cm` (ibdfilter's
-        `calculate_gw_total_ibd_matrix` as non-zero pairs). Keys: `Id1`, `Id2`
+        Total IBD (cM) of each sample pair over segments with
+        `min_seg_cm <= cM < max_seg_cm`, keeping pairs with
+        `min_total_cm <= total < max_total_cm` (None: no bound), as non-zero
+        pairs of Python ibdutils' `make_ibd_matrix`. Keys: `Id1`, `Id2`
         (names), `Index1`, `Index2` (sample indices), `TotalCm`.
+        """
+        ...
+    def get_total_ibd_matrix(
+        self,
+        min_seg_cm: float | None = None,
+        max_seg_cm: float | None = None,
+        min_total_cm: float | None = None,
+        max_total_cm: float | None = None,
+        samples: List[str] | None = None,
+    ) -> Dict[str, Any]:
+        """
+        Total IBD matrix (cM) as Python ibdutils' `make_ibd_matrix`, with the
+        bounds of `get_pair_total_ibd`, over `samples` (by default the samples
+        sharing IBD; pass the same list to compare matrices before and after
+        `remove_peaks`). Keys: `Samples` (names) and `Matrix` (symmetric 2-d
+        array with zero diagonal), e.g. for
+        `igraph.Graph.Weighted_Adjacency(matrix ** 2, mode="undirected")` and
+        `community_infomap(edge_weights="weight")`.
         """
         ...
     def get_coverage_at(self, step_bp: int) -> Dict[str, ndarray]:

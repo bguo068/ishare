@@ -294,20 +294,24 @@ impl Ibd {
             .collect()
     }
 
-    /// total IBD (cM) of each sample pair over segments of at least
-    /// `min_seg_cm`, leaving out pairs below `min_total_cm`: `Id1`/`Id2`
-    /// (names), `Index1`/`Index2` (sample indices) and `TotalCm`
-    #[pyo3(signature = (min_seg_cm=0.0, min_total_cm=0.0))]
+    /// total IBD (cM) of each sample pair over segments with `min_seg_cm <= cM
+    /// < max_seg_cm`, keeping pairs with `min_total_cm <= total <
+    /// max_total_cm` (None: no bound): `Id1`/`Id2` (names), `Index1`/`Index2`
+    /// (sample indices) and `TotalCm`
+    #[pyo3(signature = (min_seg_cm=None, max_seg_cm=None, min_total_cm=None, max_total_cm=None))]
     fn get_pair_total_ibd<'py>(
         &self,
         py: Python<'py>,
-        min_seg_cm: f32,
-        min_total_cm: f64,
+        min_seg_cm: Option<f32>,
+        max_seg_cm: Option<f32>,
+        min_total_cm: Option<f64>,
+        max_total_cm: Option<f64>,
     ) -> PyResult<Py<PyDict>> {
         let filter = flt::TotalIbdFilter {
-            min_seg_cm: Some(min_seg_cm),
-            min_total_cm: Some(min_total_cm),
-            ..Default::default()
+            min_seg_cm,
+            max_seg_cm,
+            min_total_cm,
+            max_total_cm,
         };
         let pairs = flt::pair_total_ibd(&self.ibd, &self.gmap, &filter);
         let names = self.inds.v();
@@ -331,6 +335,56 @@ impl Ibd {
         d.set_item("Index2", j.into_pyarray(py))?;
         let tot: Vec<f64> = pairs.iter().map(|(_, t)| *t).collect();
         d.set_item("TotalCm", tot.into_pyarray(py))?;
+        Ok(d.unbind())
+    }
+
+    /// total IBD matrix (cM) as Python ibdutils' `make_ibd_matrix`, with the
+    /// bounds of `get_pair_total_ibd`, over `samples` (names; by default the
+    /// samples sharing IBD): `Samples` (names) and `Matrix` (2-d array, e.g.
+    /// for igraph `Graph.Weighted_Adjacency`)
+    #[pyo3(signature = (min_seg_cm=None, max_seg_cm=None, min_total_cm=None, max_total_cm=None, samples=None))]
+    fn get_total_ibd_matrix<'py>(
+        &self,
+        py: Python<'py>,
+        min_seg_cm: Option<f32>,
+        max_seg_cm: Option<f32>,
+        min_total_cm: Option<f64>,
+        max_total_cm: Option<f64>,
+        samples: Option<Vec<String>>,
+    ) -> PyResult<Py<PyDict>> {
+        let filter = flt::TotalIbdFilter {
+            min_seg_cm,
+            max_seg_cm,
+            min_total_cm,
+            max_total_cm,
+        };
+        let samples: Vec<u32> = match samples {
+            None => flt::samples_sharing_ibd(&self.ibd),
+            Some(names) => names
+                .iter()
+                .map(|n| {
+                    self.inds
+                        .m()
+                        .get(n)
+                        .map(|i| *i as u32)
+                        .ok_or_else(|| PyValueError::new_err(format!("unknown sample {n}")))
+                })
+                .collect::<PyResult<_>>()?,
+        };
+        let m = flt::total_ibd_matrix(&self.ibd, &self.gmap, &samples, &filter);
+        let n = m.samples.len();
+        let names = self.inds.v();
+        let mat = numpy::ndarray::Array2::from_shape_vec((n, n), m.values)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let d = PyDict::new(py);
+        d.set_item(
+            "Samples",
+            m.samples
+                .iter()
+                .map(|i| names[*i as usize].clone())
+                .collect::<Vec<_>>(),
+        )?;
+        d.set_item("Matrix", mat.into_pyarray(py))?;
         Ok(d.unbind())
     }
 
