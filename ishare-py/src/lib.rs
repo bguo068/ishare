@@ -304,7 +304,12 @@ impl Ibd {
         min_seg_cm: f32,
         min_total_cm: f64,
     ) -> PyResult<Py<PyDict>> {
-        let pairs = flt::pair_total_ibd(&self.ibd, &self.gmap, min_seg_cm, min_total_cm);
+        let filter = flt::TotalIbdFilter {
+            min_seg_cm: Some(min_seg_cm),
+            min_total_cm: Some(min_total_cm),
+            ..Default::default()
+        };
+        let pairs = flt::pair_total_ibd(&self.ibd, &self.gmap, &filter);
         let names = self.inds.v();
         let d = PyDict::new(py);
         d.set_item(

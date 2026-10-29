@@ -76,8 +76,17 @@ pub fn main_filter(args: &Commands) -> Result<()> {
             segs.len()
         );
         write_removed_samples(out_prefix, &inds, &removed)?;
-        let pairs_orig =
-            pair_totals.then(|| flt::pair_total_ibd(&segs, &gmap, *min_cm, *pair_min_total_cm));
+        let pairs_orig = pair_totals.then(|| {
+            flt::pair_total_ibd(
+                &segs,
+                &gmap,
+                &flt::TotalIbdFilter {
+                    min_seg_cm: Some(*min_cm),
+                    min_total_cm: Some(*pair_min_total_cm),
+                    ..Default::default()
+                },
+            )
+        });
 
         let mut ihs_sites = vec![];
         for p in ihs {
@@ -130,7 +139,15 @@ pub fn main_filter(args: &Commands) -> Result<()> {
         write_peaks(out_prefix, &ginfo, &peaks, &selected)?;
         write_coverage(out_prefix, &ginfo, &sp, &cov_orig, &cov_rmpeaks)?;
         if let Some(pairs_orig) = pairs_orig {
-            let pairs_rmpeaks = flt::pair_total_ibd(&segs, &gmap, *min_cm, *pair_min_total_cm);
+            let pairs_rmpeaks = flt::pair_total_ibd(
+                &segs,
+                &gmap,
+                &flt::TotalIbdFilter {
+                    min_seg_cm: Some(*min_cm),
+                    min_total_cm: Some(*pair_min_total_cm),
+                    ..Default::default()
+                },
+            );
             write_pair_totals(out_prefix, &inds, &pairs_orig, &pairs_rmpeaks)?;
         }
 

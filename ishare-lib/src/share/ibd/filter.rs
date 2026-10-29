@@ -64,11 +64,14 @@ pub fn prune_high_relatedness(
     gmap: &GeneticMap,
     min_total_cm: f32,
 ) -> HashSet<u32> {
-    let related: Vec<(u32, u32)> =
-        pair_total_ibd(segs, gmap, f32::NEG_INFINITY, min_total_cm as f64)
-            .into_iter()
-            .map(|(pair, _)| pair)
-            .collect();
+    let filter = TotalIbdFilter {
+        min_total_cm: Some(min_total_cm as f64),
+        ..Default::default()
+    };
+    let related: Vec<(u32, u32)> = pair_total_ibd(segs, gmap, &filter)
+        .into_iter()
+        .map(|(pair, _)| pair)
+        .collect();
     let removed = get_samples_to_remove(related);
     segs.retain(|seg| {
         let (i, j) = seg.individual_pair();
@@ -77,10 +80,29 @@ pub fn prune_high_relatedness(
     removed
 }
 
-/// Total IBD (cM) of each individual pair, summed over segments at least
-/// `min_seg_cm` long; pairs with a total below `min_total_cm` are left out.
-/// Pairs are `(i, j)` from [IbdSeg::individual_pair] and the result is sorted
-/// by pair.
+/// Bounds on segment length and pair total IBD for [pair_total_ibd] and
+/// [total_ibd_matrix], as the arguments of Python ibdutils' `make_ibd_matrix`:
+/// segments with `min_seg_cm <= cM < max_seg_cm` are summed, and pairs with
+/// `min_total_cm <= total < max_total_cm` are kept. `None` is no bound.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TotalIbdFilter {
+    pub min_seg_cm: Option<f32>,
+    pub max_seg_cm: Option<f32>,
+    pub min_total_cm: Option<f64>,
+    pub max_total_cm: Option<f64>,
+}
+
+impl TotalIbdFilter {
+    fn keep_seg(&self, cm: f32) -> bool {
+        self.min_seg_cm.is_none_or(|x| cm >= x) && self.max_seg_cm.is_none_or(|x| cm < x)
+    }
+    fn keep_total(&self, tot: f64) -> bool {
+        self.min_total_cm.is_none_or(|x| tot >= x) && self.max_total_cm.is_none_or(|x| tot < x)
+    }
+}
+
+/// Total IBD (cM) of each individual pair `(i, j)` from
+/// [IbdSeg::individual_pair], within the bounds of `filter`, sorted by pair.
 ///
 /// This is ibdfilter's `calculate_gw_total_ibd_matrix` and Python ibdutils'
 /// `make_ibd_matrix` as a list of non-zero pairs. Segments are summed as
@@ -89,22 +111,108 @@ pub fn prune_high_relatedness(
 pub fn pair_total_ibd(
     segs: &[IbdSeg],
     gmap: &GeneticMap,
-    min_seg_cm: f32,
-    min_total_cm: f64,
+    filter: &TotalIbdFilter,
 ) -> Vec<((u32, u32), f64)> {
     let mut totals = HashMap::<(u32, u32), f64>::new();
     for seg in segs.iter() {
         let cm = seg.get_seg_len_cm(gmap);
-        if cm >= min_seg_cm {
+        if filter.keep_seg(cm) {
             *totals.entry(seg.individual_pair()).or_insert(0.0) += cm as f64;
         }
     }
     let mut v: Vec<((u32, u32), f64)> = totals
         .into_iter()
-        .filter(|(_, tot)| *tot >= min_total_cm)
+        .filter(|(_, tot)| filter.keep_total(*tot))
         .collect();
     v.sort_unstable_by_key(|x| x.0);
     v
+}
+
+/// Indices of samples sharing at least one segment, sorted
+pub fn samples_sharing_ibd(segs: &[IbdSeg]) -> Vec<u32> {
+    let mut v: Vec<u32> = segs
+        .iter()
+        .flat_map(|seg| {
+            let (i, j) = seg.individual_pair();
+            [i, j]
+        })
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Symmetric matrix of total IBD (cM) between samples, with zeros on the
+/// diagonal and for pairs left out by the filter
+#[derive(Debug, Clone, PartialEq)]
+pub struct TotalIbdMatrix {
+    /// sample indices of the rows and columns
+    pub samples: Vec<u32>,
+    /// row-major values, `samples.len()` x `samples.len()`
+    pub values: Vec<f64>,
+}
+
+impl TotalIbdMatrix {
+    pub fn get(&self, row: usize, col: usize) -> f64 {
+        self.values[row * self.samples.len() + col]
+    }
+
+    /// Write as a tab-separated table (bgzipped if `path` ends with `.gz`)
+    /// with a header `Sample` followed by sample names and one row per
+    /// sample, which pandas reads with `read_csv(path, sep="\t", index_col=0)`
+    pub fn write_tsv(&self, inds: &Individuals, path: impl AsRef<Path>) -> Result<()> {
+        use rust_htslib::bgzf;
+        let path = path.as_ref();
+        let mut f: Box<dyn Write> = match path.extension().is_some_and(|x| x == "gz") {
+            true => Box::new(std::io::BufWriter::new(
+                bgzf::Writer::from_path(path)
+                    .map_err(Box::new)
+                    .change_context(IshareError::Io)?,
+            )),
+            false => Box::new(std::io::BufWriter::new(
+                std::fs::File::create(path).change_context(IshareError::Io)?,
+            )),
+        };
+        let names = inds.v();
+        write!(f, "Sample").change_context(IshareError::Io)?;
+        for i in self.samples.iter() {
+            write!(f, "\t{}", names[*i as usize]).change_context(IshareError::Io)?;
+        }
+        writeln!(f).change_context(IshareError::Io)?;
+        let n = self.samples.len();
+        for (r, i) in self.samples.iter().enumerate() {
+            write!(f, "{}", names[*i as usize]).change_context(IshareError::Io)?;
+            for v in self.values[r * n..(r + 1) * n].iter() {
+                write!(f, "\t{v}").change_context(IshareError::Io)?;
+            }
+            writeln!(f).change_context(IshareError::Io)?;
+        }
+        f.flush().change_context(IshareError::Io)
+    }
+}
+
+/// Total IBD matrix over `samples` (e.g. [samples_sharing_ibd]) for network
+/// clustering such as infomap, as Python ibdutils' `make_ibd_matrix`; pairs
+/// with a sample not in `samples` are ignored
+pub fn total_ibd_matrix(
+    segs: &[IbdSeg],
+    gmap: &GeneticMap,
+    samples: &[u32],
+    filter: &TotalIbdFilter,
+) -> TotalIbdMatrix {
+    let index: HashMap<u32, usize> = samples.iter().enumerate().map(|(k, i)| (*i, k)).collect();
+    let n = samples.len();
+    let mut values = vec![0.0; n * n];
+    for ((i, j), tot) in pair_total_ibd(segs, gmap, filter) {
+        if let (Some(r), Some(c)) = (index.get(&i), index.get(&j)) {
+            values[r * n + c] = tot;
+            values[c * n + r] = tot;
+        }
+    }
+    TotalIbdMatrix {
+        samples: samples.to_vec(),
+        values,
+    }
 }
 
 /// Sampling points every `step` bp from the start of each chromosome, before
@@ -567,13 +675,41 @@ mod tests {
         /// ibdfilter accumulates totals in f32
         fn assert_pairs_match(segs_name: &str, pairs_name: &str) {
             let (_, gmap) = dir001_genome();
-            let res = pair_total_ibd(&read_segs(segs_name), &gmap, 2.0, 2.0);
+            let filter = TotalIbdFilter {
+                min_seg_cm: Some(2.0),
+                min_total_cm: Some(2.0),
+                ..Default::default()
+            };
+            let res = pair_total_ibd(&read_segs(segs_name), &gmap, &filter);
             let expected = rows(pairs_name);
             assert_eq!(res.len(), expected.len());
             for (((i, j), tot), r) in res.iter().zip(expected.iter()) {
                 assert_eq!((*i, *j), (r[0] as u32, r[1] as u32));
                 assert!((tot - r[2]).abs() < 1e-3, "({i}, {j}): {tot} vs {}", r[2]);
             }
+        }
+
+        #[test]
+        fn test_total_ibd_matrix_matches_ibdfilter() {
+            let (_, gmap) = dir001_genome();
+            let segs = read_segs("segs_pruned.tsv.gz");
+            let filter = TotalIbdFilter {
+                min_seg_cm: Some(2.0),
+                min_total_cm: Some(2.0),
+                ..Default::default()
+            };
+            let samples = samples_sharing_ibd(&segs);
+            assert_eq!(samples.len(), 1000);
+            let m = total_ibd_matrix(&segs, &gmap, &samples, &filter);
+            let expected = rows("pairs_pruned.tsv.gz");
+            for r in expected.iter() {
+                // sample index equals the row/column index here (ids 0..999)
+                let (i, j) = (r[0] as usize, r[1] as usize);
+                assert!((m.get(i, j) - r[2]).abs() < 1e-3);
+                assert_eq!(m.get(i, j), m.get(j, i));
+            }
+            let n_nonzero = m.values.iter().filter(|x| **x != 0.0).count();
+            assert_eq!(n_nonzero, 2 * expected.len());
         }
 
         #[test]
@@ -697,14 +833,60 @@ mod tests {
         let (_, gmap) = genome();
         // pair (1, 0): 5.005 + 1.001 cM; pair (2, 1): 3.003 cM
         let segs = [seg(0, 1, 0, 500), seg(1, 0, 1000, 1100), seg(1, 2, 0, 300)];
-        let res = pair_total_ibd(&segs, &gmap, 0.0, 0.0);
+        let res = pair_total_ibd(&segs, &gmap, &TotalIbdFilter::default());
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].0, (1, 0));
         assert!((res[0].1 - 6.006).abs() < 1e-3);
         // segment filter drops the 1 cM segment; total filter drops pair (2, 1)
-        let res = pair_total_ibd(&segs, &gmap, 2.0, 4.0);
+        let filter = TotalIbdFilter {
+            min_seg_cm: Some(2.0),
+            min_total_cm: Some(4.0),
+            ..Default::default()
+        };
+        let res = pair_total_ibd(&segs, &gmap, &filter);
         assert_eq!(res.len(), 1);
         assert!((res[0].1 - 5.005).abs() < 1e-3);
+        // upper bounds are exclusive: the 5.005 cM segment is dropped, leaving
+        // pair (1, 0) with 1.001 cM; pair (2, 1) with 3.003 cM is dropped
+        let filter = TotalIbdFilter {
+            max_seg_cm: Some(5.0),
+            max_total_cm: Some(3.003),
+            ..Default::default()
+        };
+        let res = pair_total_ibd(&segs, &gmap, &filter);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].0, (1, 0));
+        assert!((res[0].1 - 1.001).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_total_ibd_matrix() {
+        let (_, gmap) = genome();
+        let segs = [seg(0, 1, 0, 500), seg(1, 3, 0, 300)];
+        assert_eq!(samples_sharing_ibd(&segs), vec![0, 1, 3]);
+        // sample 2 has no IBD; sample 3 is not in the matrix
+        let m = total_ibd_matrix(&segs, &gmap, &[0, 1, 2], &TotalIbdFilter::default());
+        assert_eq!(m.samples, vec![0, 1, 2]);
+        assert!((m.get(0, 1) - 5.005).abs() < 1e-3);
+        assert_eq!(m.get(0, 1), m.get(1, 0));
+        assert_eq!((m.get(0, 0), m.get(2, 1), m.get(1, 2)), (0.0, 0.0, 0.0));
+
+        let inds = Individuals::from_str_iter(["a", "b", "c", "d"].into_iter());
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["m.tsv", "m.tsv.gz"] {
+            let p = tmp.path().join(name);
+            m.write_tsv(&inds, &p).unwrap();
+            let mut text = String::new();
+            std::io::Read::read_to_string(
+                &mut rust_htslib::bgzf::Reader::from_path(&p).unwrap(),
+                &mut text,
+            )
+            .unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines[0], "Sample\ta\tb\tc");
+            assert!(lines[1].starts_with("a\t0\t5.00"));
+            assert_eq!(lines[3], "c\t0\t0\t0");
+        }
     }
 
     #[test]
