@@ -64,22 +64,47 @@ pub fn prune_high_relatedness(
     gmap: &GeneticMap,
     min_total_cm: f32,
 ) -> HashSet<u32> {
-    let mut totals = HashMap::<(u32, u32), f64>::new();
-    for seg in segs.iter() {
-        *totals.entry(seg.individual_pair()).or_insert(0.0) += seg.get_seg_len_cm(gmap) as f64;
-    }
-    let mut related: Vec<(u32, u32)> = totals
-        .into_iter()
-        .filter(|(_, tot)| *tot >= min_total_cm as f64)
-        .map(|(pair, _)| pair)
-        .collect();
-    related.sort_unstable();
+    let related: Vec<(u32, u32)> =
+        pair_total_ibd(segs, gmap, f32::NEG_INFINITY, min_total_cm as f64)
+            .into_iter()
+            .map(|(pair, _)| pair)
+            .collect();
     let removed = get_samples_to_remove(related);
     segs.retain(|seg| {
         let (i, j) = seg.individual_pair();
         !removed.contains(&i) && !removed.contains(&j)
     });
     removed
+}
+
+/// Total IBD (cM) of each individual pair, summed over segments at least
+/// `min_seg_cm` long; pairs with a total below `min_total_cm` are left out.
+/// Pairs are `(i, j)` from [IbdSeg::individual_pair] and the result is sorted
+/// by pair.
+///
+/// This is ibdfilter's `calculate_gw_total_ibd_matrix` and Python ibdutils'
+/// `make_ibd_matrix` as a list of non-zero pairs. Segments are summed as
+/// given; merge diploid IBD first for sample-level totals of non-overlapping
+/// segments.
+pub fn pair_total_ibd(
+    segs: &[IbdSeg],
+    gmap: &GeneticMap,
+    min_seg_cm: f32,
+    min_total_cm: f64,
+) -> Vec<((u32, u32), f64)> {
+    let mut totals = HashMap::<(u32, u32), f64>::new();
+    for seg in segs.iter() {
+        let cm = seg.get_seg_len_cm(gmap);
+        if cm >= min_seg_cm {
+            *totals.entry(seg.individual_pair()).or_insert(0.0) += cm as f64;
+        }
+    }
+    let mut v: Vec<((u32, u32), f64)> = totals
+        .into_iter()
+        .filter(|(_, tot)| *tot >= min_total_cm)
+        .collect();
+    v.sort_unstable_by_key(|x| x.0);
+    v
 }
 
 /// Sampling points every `step` bp from the start of each chromosome, before
@@ -539,6 +564,24 @@ mod tests {
             assert_eq!(segs, read_segs("segs_pruned.tsv.gz"));
         }
 
+        /// ibdfilter accumulates totals in f32
+        fn assert_pairs_match(segs_name: &str, pairs_name: &str) {
+            let (_, gmap) = dir001_genome();
+            let res = pair_total_ibd(&read_segs(segs_name), &gmap, 2.0, 2.0);
+            let expected = rows(pairs_name);
+            assert_eq!(res.len(), expected.len());
+            for (((i, j), tot), r) in res.iter().zip(expected.iter()) {
+                assert_eq!((*i, *j), (r[0] as u32, r[1] as u32));
+                assert!((tot - r[2]).abs() < 1e-3, "({i}, {j}): {tot} vs {}", r[2]);
+            }
+        }
+
+        #[test]
+        fn test_pair_total_ibd_matches_ibdfilter() {
+            assert_pairs_match("segs_pruned.tsv.gz", "pairs_pruned.tsv.gz");
+            assert_pairs_match("segs_rmpeaks.tsv.gz", "pairs_rmpeaks.tsv.gz");
+        }
+
         #[test]
         fn test_coverage_matches_ibdfilter() {
             let (ginfo, _) = dir001_genome();
@@ -647,6 +690,21 @@ mod tests {
         let mut segs = vec![seg(0, 1, 0, 500), seg(1, 2, 0, 300)];
         assert!(prune_high_relatedness(&mut segs, &gmap, 9.0).is_empty());
         assert_eq!(segs.len(), 2);
+    }
+
+    #[test]
+    fn test_pair_total_ibd() {
+        let (_, gmap) = genome();
+        // pair (1, 0): 5.005 + 1.001 cM; pair (2, 1): 3.003 cM
+        let segs = [seg(0, 1, 0, 500), seg(1, 0, 1000, 1100), seg(1, 2, 0, 300)];
+        let res = pair_total_ibd(&segs, &gmap, 0.0, 0.0);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].0, (1, 0));
+        assert!((res[0].1 - 6.006).abs() < 1e-3);
+        // segment filter drops the 1 cM segment; total filter drops pair (2, 1)
+        let res = pair_total_ibd(&segs, &gmap, 2.0, 4.0);
+        assert_eq!(res.len(), 1);
+        assert!((res[0].1 - 5.005).abs() < 1e-3);
     }
 
     #[test]

@@ -31,6 +31,8 @@ pub fn main_filter(args: &Commands) -> Result<()> {
         min_hits,
         min_impact,
         split,
+        pair_totals,
+        pair_min_total_cm,
         out_prefix,
     } = args
     {
@@ -71,6 +73,8 @@ pub fn main_filter(args: &Commands) -> Result<()> {
             segs.len()
         );
         write_removed_samples(out_prefix, &inds, &removed)?;
+        let pairs_orig =
+            pair_totals.then(|| flt::pair_total_ibd(&segs, &gmap, *min_cm, *pair_min_total_cm));
 
         let hits = read_ihs_hits(ihs, *ihs_max_pvalue, &ginfo)?;
         if hits.is_empty() && (*min_hits > 0) {
@@ -93,6 +97,10 @@ pub fn main_filter(args: &Commands) -> Result<()> {
 
         write_peaks(out_prefix, &ginfo, &peaks, &selected)?;
         write_coverage(out_prefix, &ginfo, &sp, &cov_orig, &cov_rmpeaks)?;
+        if let Some(pairs_orig) = pairs_orig {
+            let pairs_rmpeaks = flt::pair_total_ibd(&segs, &gmap, *min_cm, *pair_min_total_cm);
+            write_pair_totals(out_prefix, &inds, &pairs_orig, &pairs_rmpeaks)?;
+        }
 
         let ibd_path =
             output_from_prefix(out_prefix, "ibd.gz").change_context(IbdUtilsError::Output)?;
@@ -243,6 +251,39 @@ fn write_coverage(
     f.flush().change_context(IbdUtilsError::Output)
 }
 
+/// total IBD of each pair (sorted by pair) before and after removing peaks;
+/// 0 where a pair is not in a list
+fn write_pair_totals(
+    prefix: &Path,
+    inds: &Individuals,
+    orig: &[((u32, u32), f64)],
+    rmpeaks: &[((u32, u32), f64)],
+) -> Result<()> {
+    let mut f = create_output(prefix, "pairs.tsv")?;
+    writeln!(f, "Id1\tId2\tTotalCmOrig\tTotalCmRmPeaks").change_context(IbdUtilsError::Output)?;
+    let names = inds.v();
+    let (mut a, mut b) = (orig.iter().peekable(), rmpeaks.iter().peekable());
+    loop {
+        let (pair, x, y) = match (a.peek(), b.peek()) {
+            (None, None) => break,
+            (Some(p), Some(q)) if p.0 == q.0 => (p.0, p.1, q.1),
+            (Some(p), Some(q)) if p.0 < q.0 => (p.0, p.1, 0.0),
+            (Some(p), None) => (p.0, p.1, 0.0),
+            (_, Some(q)) => (q.0, 0.0, q.1),
+        };
+        if a.peek().map(|p| p.0) == Some(pair) {
+            a.next();
+        }
+        if b.peek().map(|q| q.0) == Some(pair) {
+            b.next();
+        }
+        let (i, j) = pair;
+        writeln!(f, "{}\t{}\t{x}\t{y}", names[i as usize], names[j as usize])
+            .change_context(IbdUtilsError::Output)?;
+    }
+    f.flush().change_context(IbdUtilsError::Output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +312,8 @@ mod tests {
             min_hits: 1,
             min_impact: 0.01,
             split,
+            pair_totals: !split,
+            pair_min_total_cm: 2.0,
             out_prefix: out_prefix.to_path_buf(),
         };
         main_filter(&args).unwrap();
@@ -326,6 +369,20 @@ mod tests {
         let ibd = read_back(ginfo, gmap, &tmp.path().join("res/flt.ibd.gz"));
         // same count as ibdfilter's segs_rmpeaks.tsv.gz
         assert_eq!(ibd.as_slice().len(), 504581);
+
+        // pairs: same as ibdfilter's pairs_pruned.tsv.gz (331568 pairs); totals
+        // never grow after removing peaks
+        let pairs = std::fs::read_to_string(tmp.path().join("res/flt.pairs.tsv")).unwrap();
+        let mut n_orig = 0;
+        for l in pairs.lines().skip(1) {
+            let f: Vec<f64> = l.split('\t').map(|x| x.parse().unwrap()).collect();
+            assert!(f[0] > f[1]);
+            assert!(f[3] <= f[2] + 1e-6 || f[2] == 0.0, "{l}");
+            if f[2] > 0.0 {
+                n_orig += 1;
+            }
+        }
+        assert_eq!(n_orig, 331568);
     }
 
     #[test]

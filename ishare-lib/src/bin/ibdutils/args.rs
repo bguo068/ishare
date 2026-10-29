@@ -244,6 +244,14 @@ pub enum Commands {
         /// contig of its own in the IBDNe input files
         #[arg(long, default_value_t = false)]
         split: bool,
+        /// Also write total IBD of each sample pair before and after removing
+        /// peaks to {prefix}.pairs.tsv (e.g. for network clustering)
+        #[arg(long, default_value_t = false)]
+        pair_totals: bool,
+        /// Leave out pairs whose total IBD (cM) is below this value in
+        /// {prefix}.pairs.tsv
+        #[arg(long, default_value_t = 0.0)]
+        pair_min_total_cm: f64,
         /// Output prefix: writes {prefix}.removed_samples.txt,
         /// {prefix}.peaks.tsv, {prefix}.cov.tsv and IBDNe input files
         /// {prefix}.ibd.gz and {prefix}.map
