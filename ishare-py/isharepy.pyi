@@ -1,4 +1,4 @@
-from typing import List, Tuple, Dict
+from typing import Any, Dict, List, Sequence, Tuple
 from numpy import ndarray
 
 class GInfo:
@@ -27,6 +27,14 @@ class GInfo:
           `addition_chromname_2_id_map = {"chr1": 0, "chr2": 1}`
         #### Return
         an `GInfo` object
+        """
+        ...
+    @staticmethod
+    def from_toml_file(path: str) -> "GInfo":
+        """
+        Read a genome info toml file (as used by the ishare command line tools).
+        Genetic map files listed in it are relative to the toml file; use
+        `GMap.from_ginfo` to read them.
         """
         ...
 
@@ -60,6 +68,13 @@ class GMap:
         """
         ...
     @staticmethod
+    def from_ginfo(ginfo: GInfo) -> "GMap":
+        """
+        Create a genome-wide GMap from the genetic map files listed in a genome
+        info toml file read by `GInfo.from_toml_file`
+        """
+        ...
+    @staticmethod
     def from_constant_rate(rate: float, chrlen: int) -> "GMap":
         """
         Create a GMap for a single chromosome using constant rate
@@ -83,7 +98,7 @@ class GMap:
         """
         ...
 
-class IBD:
+class Ibd:
     """
     A class representing IbdSet
     """
@@ -95,9 +110,9 @@ class IBD:
         ibd_files: List[str],
         ibd_format: str,
         samples: List[str],
-    ) -> "IBD":
+    ) -> "Ibd":
         """
-        Create a IBD Object
+        Create a Ibd Object
 
         #### Arguments
         - `ginfo`: GInfo object
@@ -113,7 +128,7 @@ class IBD:
         - `samples`: list of strings indicating the names of samples
 
         #### Return
-        an `IBD` object
+        an `Ibd` object
         """
         ...
     def get_coverage(self, step: int) -> Dict[str, ndarray]:
@@ -153,6 +168,121 @@ class IBD:
         without much memory allocation.
         """
         ...
+
+    # IBD filtering for selection correction (ported from ibdfilter). Positions
+    # named Gw* are genome-wide and 0-based; Start/End are chromosome-level and
+    # 1-based. Segments and peaks include both ends.
+    def remove_short_segments(self, min_cm: float) -> None:
+        """Remove segments shorter than `min_cm`"""
+        ...
+    def prune_high_relatedness(self, min_total_cm: float) -> List[str]:
+        """
+        Remove all segments of samples chosen (largest number of related pairs
+        first, ties to the smallest sample index) so no sample pair with total
+        IBD >= `min_total_cm` is left. Returns the removed sample names.
+        """
+        ...
+    def get_pair_total_ibd(
+        self, min_seg_cm: float = 0.0, min_total_cm: float = 0.0
+    ) -> Dict[str, Any]:
+        """
+        Total IBD (cM) of each sample pair over segments of at least
+        `min_seg_cm`, leaving out pairs below `min_total_cm` (ibdfilter's
+        `calculate_gw_total_ibd_matrix` as non-zero pairs). Keys: `Id1`, `Id2`
+        (names), `Index1`, `Index2` (sample indices), `TotalCm`.
+        """
+        ...
+    def get_coverage_at(self, step_bp: int) -> Dict[str, ndarray]:
+        """
+        IBD coverage at sampling points every `step_bp` bp from each
+        chromosome start. Keys: `ChromosomeId`, `ChrPos`, `GwPos`, `Coverage`.
+        """
+        ...
+    def find_peaks(
+        self,
+        step_bp: int,
+        hits: Sequence[int],
+        trim: float = 0.05,
+        n_std: float = 2.0,
+    ) -> Dict[str, Any]:
+        """
+        Peaks of IBD coverage (see `get_coverage_at`): runs of sampling points
+        above the chromosome's `trim`-trimmed mean + `n_std` trimmed std,
+        extended while coverage stays above the median. `hits` are genome-wide
+        0-based positions of selection test hits (e.g. `GwPos` from `ihs`).
+        Keys: `GwStart`, `GwEnd`, `Chromosome`, `Start`, `End`, `NumHits`,
+        `ImpactIndex`.
+        """
+        ...
+    def remove_peaks(
+        self, gw_starts: Sequence[int], gw_ends: Sequence[int], split: bool = False
+    ) -> None:
+        """
+        Remove IBD within the given peaks (e.g. rows of `find_peaks` with
+        `NumHits >= 1` and `ImpactIndex >= 0.01`). With `split`, each remaining
+        region of a chromosome becomes a contig of its own (see `get_contigs`).
+        Segments are not filtered by length afterwards; call
+        `remove_short_segments` if needed.
+        """
+        ...
+    def to_dict(self) -> Dict[str, Any]:
+        """
+        Segments. Keys: `Id1`, `Hap1`, `Id2`, `Hap2` (hap-IBD haplotype index:
+        1, 2, or 0 for merged/haploid), `Chromosome`, `Start`, `End`,
+        `GwStart`, `GwEnd`, `Cm`.
+        """
+        ...
+    def get_contigs(self) -> Dict[str, Any]:
+        """
+        Chromosomes, or contigs after `remove_peaks(..., split=True)`. Keys:
+        `Name`, `GwStart`, `Size` (bp), `Cm`.
+        """
+        ...
+    def write_ibdne_input(self, ibd_path: str, map_path: str) -> None:
+        """
+        Write IBDNe input files: bgzipped segments in hap-IBD format and a
+        PLINK map of each chromosome/contig
+        """
+        ...
+    def write_hapne_input(
+        self,
+        out_dir: str,
+        pseudo_diploid: bool = False,
+        min_cm: float = 2.0,
+        min_contig_cm: float = 20.0,
+        population_name: str = "pop1",
+    ) -> None:
+        """
+        Write HapNe-IBD input files to `out_dir`: regions.txt,
+        HIST/{NAME}.ibd.hist (0.005 Morgan bins) and config.ini
+        """
+        ...
+
+def ihs(
+    ginfo: GInfo,
+    vcf_files: List[str],
+    min_ehh: float = 0.05,
+    min_maf: float = 0.05,
+    include_edges: bool = False,
+    gap_scale: int = 20000,
+    max_gap: int = 200000,
+    n_bins: int = 50,
+) -> Dict[str, Any]:
+    """
+    Standardized iHS of biallelic SNPs in indexed bcf/vcf files with phased
+    genotypes, following scikit-allel `ihs` (physical distance) and
+    `standardize_by_allele_count` over all sites of all files. Keys:
+    `Chromosome`, `Position` (1-based), `GwPos` (genome-wide 0-based),
+    `AltCount`, `Ihh0`, `Ihh1`, `RawIHS`, `StdIHS`, `PValue`.
+    """
+    ...
+
+def adjust_pvalues(pvalues: Sequence[float], method: str) -> ndarray:
+    """
+    Adjusted p-values as statsmodels `multipletests`; `method` is "none",
+    "bonferroni" or "fdr_bh"
+    """
+    ...
 
 class RVar:
     """

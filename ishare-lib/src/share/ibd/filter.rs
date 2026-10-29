@@ -398,7 +398,7 @@ pub fn split_at_regions(
 
 /// hap-IBD haplotype index of an [IbdSeg] haplotype code: 1 and 2 for the two
 /// haplotypes, 0 for merged diploid segments and haploid genomes
-fn hapibd_hap(code: u8) -> u8 {
+pub fn hapibd_hap(code: u8) -> u8 {
     match code {
         0 => 1,
         1 => 2,

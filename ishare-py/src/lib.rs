@@ -10,6 +10,7 @@ use ishare::{
     share::{
         ibd::{
             coverage::CovCounter,
+            filter::{self as flt, IbdPeak},
             ibdseg::IbdSeg,
             ibdset::{IbdSet, IbdSetPloidyStatus, IbdSetSortStatus},
         },
@@ -17,7 +18,10 @@ use ishare::{
         pairs::PairChunkIter,
     },
     site::Sites,
-    stat::xirs::{XirsBuilder, XirsBuilder2},
+    stat::{
+        ihs::{adjust_pvalues as adjust, ihs_from_vcfs, IhsParams, PvalueCorrection},
+        xirs::{XirsBuilder, XirsBuilder2},
+    },
     utils::path::from_prefix,
     vcf::read_vcf,
 };
@@ -95,6 +99,16 @@ impl GInfo {
 
         Ok(GInfo { ginfo })
     }
+
+    /// read a genome info toml file (genetic map files listed in it are
+    /// relative to the toml file)
+    #[staticmethod]
+    fn from_toml_file(path: &str) -> PyResult<Self> {
+        let ginfo = GenomeInfo::from_toml_file(path).map_err(convert_err)?;
+        Ok(GInfo {
+            ginfo: Arc::new(ginfo),
+        })
+    }
 }
 
 #[pyclass]
@@ -134,6 +148,15 @@ impl GMap {
     fn from_plink_map_file(p: &str, chrlen: u32) -> PyResult<Self> {
         Ok(Self {
             gmap: Arc::new(GeneticMap::from_plink_map(p, chrlen).unwrap()),
+        })
+    }
+    /// genome-wide map from the genetic map files listed in a genome info
+    /// toml file (see `GInfo.from_toml_file`)
+    #[staticmethod]
+    fn from_ginfo(ginfo: &GInfo) -> PyResult<Self> {
+        let gmap = GeneticMap::from_genome_info(&ginfo.ginfo).map_err(convert_err)?;
+        Ok(Self {
+            gmap: Arc::new(gmap),
         })
     }
     #[staticmethod]
@@ -313,6 +336,286 @@ impl Ibd {
         res_dict.set_item("Pvalue", xirs_res.pval.into_pyarray(py))?;
 
         Ok(res_dict.unbind())
+    }
+
+    /// remove segments shorter than `min_cm`
+    fn remove_short_segments(&mut self, min_cm: f32) {
+        flt::remove_short_segments(&mut self.ibd, &self.gmap, min_cm);
+    }
+
+    /// remove all segments of samples chosen so that no sample pair with total
+    /// IBD >= `min_total_cm` is left; returns the removed sample names
+    fn prune_high_relatedness(&mut self, min_total_cm: f32) -> Vec<String> {
+        let removed = flt::prune_high_relatedness(&mut self.ibd, &self.gmap, min_total_cm);
+        let mut removed: Vec<u32> = removed.into_iter().collect();
+        removed.sort_unstable();
+        removed
+            .iter()
+            .map(|i| self.inds.v()[*i as usize].clone())
+            .collect()
+    }
+
+    /// total IBD (cM) of each sample pair over segments of at least
+    /// `min_seg_cm`, leaving out pairs below `min_total_cm`: `Id1`/`Id2`
+    /// (names), `Index1`/`Index2` (sample indices) and `TotalCm`
+    #[pyo3(signature = (min_seg_cm=0.0, min_total_cm=0.0))]
+    fn get_pair_total_ibd<'py>(
+        &self,
+        py: Python<'py>,
+        min_seg_cm: f32,
+        min_total_cm: f64,
+    ) -> PyResult<Py<PyDict>> {
+        let pairs = flt::pair_total_ibd(&self.ibd, &self.gmap, min_seg_cm, min_total_cm);
+        let names = self.inds.v();
+        let d = PyDict::new(py);
+        d.set_item(
+            "Id1",
+            pairs
+                .iter()
+                .map(|((i, _), _)| names[*i as usize].clone())
+                .collect::<Vec<_>>(),
+        )?;
+        d.set_item(
+            "Id2",
+            pairs
+                .iter()
+                .map(|((_, j), _)| names[*j as usize].clone())
+                .collect::<Vec<_>>(),
+        )?;
+        let (i, j): (Vec<u32>, Vec<u32>) = pairs.iter().map(|(p, _)| *p).unzip();
+        d.set_item("Index1", i.into_pyarray(py))?;
+        d.set_item("Index2", j.into_pyarray(py))?;
+        let tot: Vec<f64> = pairs.iter().map(|(_, t)| *t).collect();
+        d.set_item("TotalCm", tot.into_pyarray(py))?;
+        Ok(d.unbind())
+    }
+
+    /// IBD coverage at sampling points every `step_bp` bp from each chromosome
+    /// start; a segment covers points between its start and end inclusive
+    fn get_coverage_at<'py>(&self, py: Python<'py>, step_bp: u32) -> PyResult<Py<PyDict>> {
+        let sp = flt::sampling_points(&self.ginfo, step_bp);
+        let cov = flt::coverage(&self.ibd, &sp);
+        let (chrid, chrpos): (Vec<u32>, Vec<u32>) = sp
+            .iter()
+            .map(|p| {
+                let (c, _, pos) = self.ginfo.to_chr_pos(*p);
+                (c as u32, pos)
+            })
+            .unzip();
+        let d = PyDict::new(py);
+        d.set_item("ChromosomeId", chrid.into_pyarray(py))?;
+        d.set_item("ChrPos", chrpos.into_pyarray(py))?;
+        d.set_item("GwPos", sp.into_pyarray(py))?;
+        d.set_item("Coverage", cov.into_pyarray(py))?;
+        Ok(d.unbind())
+    }
+
+    /// peaks of IBD coverage (sampling every `step_bp` bp) with the number of
+    /// selection test hits (genome-wide 0-based positions in `hits`) and
+    /// impact index: `GwStart`, `GwEnd` (0-based, inclusive), `Chromosome`,
+    /// `Start`, `End` (1-based), `NumHits`, `ImpactIndex`
+    #[pyo3(signature = (step_bp, hits, trim=0.05, n_std=2.0))]
+    fn find_peaks<'py>(
+        &self,
+        py: Python<'py>,
+        step_bp: u32,
+        hits: Vec<u32>,
+        trim: f64,
+        n_std: f64,
+    ) -> PyResult<Py<PyDict>> {
+        let sp = flt::sampling_points(&self.ginfo, step_bp);
+        let cov = flt::coverage(&self.ibd, &sp);
+        let peaks =
+            flt::find_peaks(&sp, &cov, &self.ginfo, &hits, trim, n_std).map_err(convert_err)?;
+        let mut chrom = vec![];
+        let mut start = vec![];
+        let mut end = vec![];
+        for p in peaks.iter() {
+            let (c, name, s) = self.ginfo.to_chr_pos(p.start);
+            chrom.push(name.to_owned());
+            start.push(s + 1);
+            end.push(p.end - self.ginfo.gwstarts[c] + 1);
+        }
+        let d = PyDict::new(py);
+        d.set_item(
+            "GwStart",
+            peaks
+                .iter()
+                .map(|p| p.start)
+                .collect::<Vec<_>>()
+                .into_pyarray(py),
+        )?;
+        d.set_item(
+            "GwEnd",
+            peaks
+                .iter()
+                .map(|p| p.end)
+                .collect::<Vec<_>>()
+                .into_pyarray(py),
+        )?;
+        d.set_item("Chromosome", chrom)?;
+        d.set_item("Start", start.into_pyarray(py))?;
+        d.set_item("End", end.into_pyarray(py))?;
+        d.set_item(
+            "NumHits",
+            peaks
+                .iter()
+                .map(|p| p.num_hits)
+                .collect::<Vec<_>>()
+                .into_pyarray(py),
+        )?;
+        d.set_item(
+            "ImpactIndex",
+            peaks
+                .iter()
+                .map(|p| p.impact_index)
+                .collect::<Vec<_>>()
+                .into_pyarray(py),
+        )?;
+        Ok(d.unbind())
+    }
+
+    /// remove IBD within peaks given by genome-wide 0-based inclusive bounds
+    /// (e.g. selected rows of `find_peaks`); with `split`, each remaining
+    /// region of a chromosome becomes a contig of its own and the genome and
+    /// genetic map of this object are replaced (see `get_contigs`)
+    #[pyo3(signature = (gw_starts, gw_ends, split=false))]
+    fn remove_peaks(
+        &mut self,
+        gw_starts: Vec<u32>,
+        gw_ends: Vec<u32>,
+        split: bool,
+    ) -> PyResult<()> {
+        if gw_starts.len() != gw_ends.len() {
+            return Err(PyValueError::new_err(
+                "gw_starts and gw_ends differ in length",
+            ));
+        }
+        let peaks: Vec<IbdPeak> = gw_starts
+            .iter()
+            .zip(gw_ends.iter())
+            .map(|(s, e)| IbdPeak {
+                start: *s,
+                end: *e,
+                num_hits: 0,
+                impact_index: 0.0,
+            })
+            .collect();
+        let keep = flt::regions_to_keep(&self.ginfo, &peaks);
+        let mut segs = flt::clip_segments(&self.ibd, &keep);
+        if split {
+            let (ginfo, gmap, new_segs) =
+                flt::split_at_regions(&self.ginfo, &self.gmap, &keep, &segs)
+                    .map_err(convert_err)?;
+            self.ginfo = Arc::new(ginfo);
+            self.gmap = Arc::new(gmap);
+            segs = new_segs;
+        }
+        segs.sort_by_key(|s| (s.haplotype_pair(), s.coords()));
+        self.ibd = segs;
+        self.sort_status = IbdSetSortStatus::SortedByHaplotypePair;
+        Ok(())
+    }
+
+    /// segments: `Id1`, `Hap1`, `Id2`, `Hap2` (hap-IBD haplotype index: 1, 2,
+    /// or 0 for merged/haploid), `Chromosome`, `Start`, `End` (1-based),
+    /// `GwStart`, `GwEnd` (genome-wide 0-based) and `Cm`
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        let names = self.inds.v();
+        let n = self.ibd.len();
+        let (mut id1, mut id2, mut chrom) = (vec![], vec![], vec![]);
+        let (mut hap1, mut hap2) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut start, mut end, mut cm) = (vec![], vec![], vec![]);
+        for seg in self.ibd.iter() {
+            let (i, m, j, k) = seg.haplotype_pair();
+            id1.push(names[i as usize].clone());
+            id2.push(names[j as usize].clone());
+            hap1.push(flt::hapibd_hap(m));
+            hap2.push(flt::hapibd_hap(k));
+            let (c, name, s) = self.ginfo.to_chr_pos(seg.s);
+            chrom.push(name.to_owned());
+            start.push(s + 1);
+            end.push(seg.e - self.ginfo.gwstarts[c] + 1);
+            cm.push(seg.get_seg_len_cm(&self.gmap));
+        }
+        let d = PyDict::new(py);
+        d.set_item("Id1", id1)?;
+        d.set_item("Hap1", hap1.into_pyarray(py))?;
+        d.set_item("Id2", id2)?;
+        d.set_item("Hap2", hap2.into_pyarray(py))?;
+        d.set_item("Chromosome", chrom)?;
+        d.set_item("Start", start.into_pyarray(py))?;
+        d.set_item("End", end.into_pyarray(py))?;
+        d.set_item(
+            "GwStart",
+            self.ibd
+                .iter()
+                .map(|x| x.s)
+                .collect::<Vec<_>>()
+                .into_pyarray(py),
+        )?;
+        d.set_item(
+            "GwEnd",
+            self.ibd
+                .iter()
+                .map(|x| x.e)
+                .collect::<Vec<_>>()
+                .into_pyarray(py),
+        )?;
+        d.set_item("Cm", cm.into_pyarray(py))?;
+        Ok(d.unbind())
+    }
+
+    /// chromosomes (or contigs after `remove_peaks(..., split=True)`):
+    /// `Name`, `GwStart`, `Size` (bp) and `Cm`
+    fn get_contigs<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        let g = &self.ginfo;
+        let cm: Vec<f32> = g
+            .gwstarts
+            .iter()
+            .zip(g.chromsize.iter())
+            .map(|(s, n)| self.gmap.get_cm_len(*s, *s + *n - 1))
+            .collect();
+        let d = PyDict::new(py);
+        d.set_item("Name", g.chromnames.clone())?;
+        d.set_item("GwStart", g.gwstarts.clone().into_pyarray(py))?;
+        d.set_item("Size", g.chromsize.clone().into_pyarray(py))?;
+        d.set_item("Cm", cm.into_pyarray(py))?;
+        Ok(d.unbind())
+    }
+
+    /// write IBDNe input files: bgzipped segments in hap-IBD format and a
+    /// PLINK map of each chromosome/contig
+    fn write_ibdne_input(&self, ibd_path: &str, map_path: &str) -> PyResult<()> {
+        flt::write_ibdne_input(
+            &self.ibd,
+            &self.ginfo,
+            &self.gmap,
+            &self.inds,
+            ibd_path,
+            map_path,
+        )
+        .map_err(convert_err)
+    }
+
+    /// write HapNe-IBD input files (regions.txt, HIST/*.ibd.hist, config.ini)
+    #[pyo3(signature = (out_dir, pseudo_diploid=false, min_cm=2.0, min_contig_cm=20.0, population_name="pop1"))]
+    fn write_hapne_input(
+        &self,
+        out_dir: &str,
+        pseudo_diploid: bool,
+        min_cm: f32,
+        min_contig_cm: f32,
+        population_name: &str,
+    ) -> PyResult<()> {
+        let config = flt::HapneConfig {
+            population_name,
+            pseudo_diploid,
+            min_cm,
+            min_contig_cm,
+        };
+        flt::write_hapne_input(&self.ibd, &self.ginfo, &self.gmap, &config, out_dir)
+            .map_err(convert_err)
     }
 
     fn cmp_with(&self) {}
@@ -644,6 +947,117 @@ impl RVar {
     }
 }
 
+/// standardized iHS (following scikit-allel) of biallelic SNPs in indexed
+/// bcf/vcf files with phased genotypes: `Chromosome`, `Position` (1-based),
+/// `GwPos` (genome-wide 0-based), `AltCount`, `Ihh0`, `Ihh1`, `RawIHS`,
+/// `StdIHS`, `PValue`; raw scores of all files are standardized together
+#[pyfunction]
+#[pyo3(signature = (ginfo, vcf_files, min_ehh=0.05, min_maf=0.05, include_edges=false, gap_scale=20000, max_gap=200000, n_bins=50))]
+#[allow(clippy::too_many_arguments)]
+fn ihs<'py>(
+    py: Python<'py>,
+    ginfo: &GInfo,
+    vcf_files: Vec<String>,
+    min_ehh: f64,
+    min_maf: f64,
+    include_edges: bool,
+    gap_scale: u32,
+    max_gap: u32,
+    n_bins: usize,
+) -> PyResult<Py<PyDict>> {
+    let params = IhsParams {
+        min_ehh,
+        min_maf,
+        include_edges,
+        gap_scale: Some(gap_scale),
+        max_gap: Some(max_gap),
+    };
+    let g = &ginfo.ginfo;
+    let res = py
+        .detach(|| ihs_from_vcfs(&vcf_files, g, &params, n_bins))
+        .map_err(convert_err)?;
+    let gw_pos: Vec<u32> = res
+        .iter()
+        .map(|x| g.to_gw_pos(g.idx[&x.chrom], x.pos - 1))
+        .collect();
+    let d = PyDict::new(py);
+    d.set_item(
+        "Chromosome",
+        res.iter().map(|x| x.chrom.clone()).collect::<Vec<_>>(),
+    )?;
+    d.set_item(
+        "Position",
+        res.iter()
+            .map(|x| x.pos)
+            .collect::<Vec<_>>()
+            .into_pyarray(py),
+    )?;
+    d.set_item("GwPos", gw_pos.into_pyarray(py))?;
+    d.set_item(
+        "AltCount",
+        res.iter()
+            .map(|x| x.alt_count)
+            .collect::<Vec<_>>()
+            .into_pyarray(py),
+    )?;
+    d.set_item(
+        "Ihh0",
+        res.iter()
+            .map(|x| x.ihh0)
+            .collect::<Vec<_>>()
+            .into_pyarray(py),
+    )?;
+    d.set_item(
+        "Ihh1",
+        res.iter()
+            .map(|x| x.ihh1)
+            .collect::<Vec<_>>()
+            .into_pyarray(py),
+    )?;
+    d.set_item(
+        "RawIHS",
+        res.iter()
+            .map(|x| x.raw)
+            .collect::<Vec<_>>()
+            .into_pyarray(py),
+    )?;
+    d.set_item(
+        "StdIHS",
+        res.iter()
+            .map(|x| x.std)
+            .collect::<Vec<_>>()
+            .into_pyarray(py),
+    )?;
+    d.set_item(
+        "PValue",
+        res.iter()
+            .map(|x| x.pvalue)
+            .collect::<Vec<_>>()
+            .into_pyarray(py),
+    )?;
+    Ok(d.unbind())
+}
+
+/// adjusted p-values as statsmodels `multipletests`; `method` is "none",
+/// "bonferroni" or "fdr_bh"
+#[pyfunction]
+fn adjust_pvalues<'py>(py: Python<'py>, pvalues: Vec<f64>, method: &str) -> PyResult<Py<PyAny>> {
+    let method = match method {
+        "none" => PvalueCorrection::None,
+        "bonferroni" => PvalueCorrection::Bonferroni,
+        "fdr_bh" => PvalueCorrection::FdrBh,
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "method {method} is not one of none, bonferroni, fdr_bh"
+            )))
+        }
+    };
+    Ok(adjust(&pvalues, method)
+        .into_pyarray(py)
+        .into_any()
+        .unbind())
+}
+
 /// A Python module implemented in Rust.
 #[pymodule]
 mod isharepy {
@@ -654,6 +1068,8 @@ mod isharepy {
         m.add_class::<GMap>()?;
         m.add_class::<GInfo>()?;
         m.add_class::<RVar>()?;
+        m.add_function(wrap_pyfunction!(super::ihs, m)?)?;
+        m.add_function(wrap_pyfunction!(super::adjust_pvalues, m)?)?;
         Ok(())
     }
 }
