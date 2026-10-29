@@ -33,6 +33,12 @@ manipulation across chromosomes.
 been integrated to improve various IBD processing and analysis functionalities,
 enhancing code maintainability and readability.
 
+- `ibdutils filter` (ported from
+[`ibdfilter`](https://github.com/bguo068/ibdfilter)) removes IBD within peaks of
+excess IBD sharing that contain selection signals (e.g. iHS from `bcftk ihs`),
+prunes highly related samples and writes IBDNe input files, optionally splitting
+chromosomes at the removed peaks.
+
 - **Command Line Tool:** `ibdutils`
 - **Python Package (work in progress):** `isharepy` for IBD-related classes.
 
@@ -50,6 +56,9 @@ A small set of BCF/VCF utilities (ported from
 - `filtmiss`: iteratively filter sites and samples by genotype non-missing rates
 - `calcfws`: calculate the within-host diversity statistic Fws from FMT/AD
 - `dropindel`: drop non-SNP alleles and recode FMT/GT and FMT/AD accordingly
+- `ihs`: calculate standardized iHS from phased genotypes, following
+  [`scikit-allel`](https://scikit-allel.readthedocs.io/en/stable/stats/selection.html)
+  `ihs` and `standardize_by_allele_count`
 
 - **Command Line Tool:** `bcftk`
 

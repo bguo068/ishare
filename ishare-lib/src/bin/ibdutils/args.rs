@@ -191,6 +191,65 @@ pub enum Commands {
         #[arg(short = 'o', long, default_value = "ibdcov_res.csv")]
         out: PathBuf,
     },
+    /// Remove IBD within peaks of excess IBD sharing that contain selection
+    /// signals (ported from ibdfilter): drop short segments, prune highly
+    /// related samples, find coverage peaks, remove peaks with enough
+    /// selection test hits and impact, and write IBDNe input files.
+    Filter {
+        /// Path to genome info toml file (input)
+        #[arg(short = 'g', long, default_value = "genome.toml")]
+        genome_info: PathBuf,
+        /// Path to sample list file
+        #[arg(short = 's', long, required = true)]
+        sample_lst: PathBuf,
+        /// fmt of ibd, supported format 'hapibd', 'tskibd' and 'hmmibd'
+        #[arg(short = 'f', long, required = true)]
+        fmt: String,
+        /// IBD directory
+        #[arg(short = 'i', long, required = true)]
+        ibd_dir: PathBuf,
+        /// iHS tables from `bcftk ihs`; every site with a standardized iHS
+        /// is a selection test hit (as in ibdfilter), unless --ihs-max-pvalue
+        /// is given
+        #[arg(long)]
+        ihs: Vec<PathBuf>,
+        /// Only count iHS sites with p-value below this value as hits
+        #[arg(long)]
+        ihs_max_pvalue: Option<f64>,
+        /// Segments shorter than this (cM) are dropped, both before pruning
+        /// and after removing peaks
+        #[arg(long, default_value_t = 2.0)]
+        min_cm: f32,
+        /// Sample pairs with total IBD >= genome size (cM) * threshold are
+        /// highly related; samples are removed until no such pair is left
+        #[arg(short = 'T', long, default_value_t = 0.5)]
+        relatedness_threshold: f64,
+        /// Distance (bp) between sampling points for IBD coverage
+        #[arg(long, default_value_t = 150)]
+        step_bp: u32,
+        /// Proportion of coverage values trimmed on each side when
+        /// calculating the mean and std for the peak threshold
+        #[arg(long, default_value_t = 0.05)]
+        trim: f64,
+        /// Peak cores have coverage above trimmed mean + n_std * trimmed std
+        #[arg(long, default_value_t = 2.0)]
+        n_std: f64,
+        /// Only remove peaks with at least this many selection test hits
+        #[arg(long, default_value_t = 1)]
+        min_hits: u32,
+        /// Only remove peaks with impact index at least this value
+        #[arg(long, default_value_t = 0.01)]
+        min_impact: f64,
+        /// Split chromosomes at removed peaks so each remaining region is a
+        /// contig of its own in the IBDNe input files
+        #[arg(long, default_value_t = false)]
+        split: bool,
+        /// Output prefix: writes {prefix}.removed_samples.txt,
+        /// {prefix}.peaks.tsv, {prefix}.cov.tsv and IBDNe input files
+        /// {prefix}.ibd.gz and {prefix}.map
+        #[arg(short = 'o', long, default_value = "ibd_filter")]
+        out_prefix: PathBuf,
+    },
 }
 
 #[derive(Args)]

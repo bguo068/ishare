@@ -145,7 +145,7 @@ pub fn main_encode(args: &Commands) -> Result<()> {
     }
     Ok(())
 }
-fn read_ibd(
+pub fn read_ibd(
     ginfo: Arc<GenomeInfo>,
     gmap: Arc<GeneticMap>,
     inds: Arc<Individuals>,

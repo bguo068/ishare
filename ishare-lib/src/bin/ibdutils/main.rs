@@ -20,6 +20,7 @@ pub mod args;
 pub mod compare;
 pub mod coverage;
 pub mod encode;
+pub mod filter;
 #[cfg(feature = "plotibd")]
 pub mod plotibd;
 pub mod unrelated;
@@ -52,6 +53,7 @@ fn main_entry() -> Result<()> {
             args @ Commands::Coverage { .. } => {
                 coverage::main_coverage(args).attach("ibdutil coverage")?
             }
+            args @ Commands::Filter { .. } => filter::main_filter(args).attach("ibdutil filter")?,
         },
 
         None => {

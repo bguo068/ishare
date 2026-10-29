@@ -1,11 +1,11 @@
 use super::args::*;
-use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ahash::HashSet;
 use env_logger;
 use ishare::{
     genome::GenomeInfo,
     gmap::{self, GeneticMap},
     indiv::*,
-    share::ibd::ibdset::*,
+    share::ibd::{filter::get_samples_to_remove, ibdset::*},
 };
 use log::*;
 use std::path::PathBuf;
@@ -113,53 +113,6 @@ fn get_related_pairs(ibd: &IbdSet, threshold: f64) -> Result<Vec<(u32, u32)>> {
     Ok(v)
 }
 
-fn get_samples_to_remove(mut related_pairs: Vec<(u32, u32)>) -> HashSet<u32> {
-    let mut hashset = HashSet::new();
-    let mut degree = HashMap::<u32, u32>::with_capacity(related_pairs.len() * 2);
-
-    while !related_pairs.is_empty() {
-        calc_degrees(&related_pairs, &mut degree);
-        let sample_with_max_degree = get_sample_with_largest_degree(&degree);
-        remove_pairs_with_sample(&mut related_pairs, sample_with_max_degree);
-        hashset.insert(sample_with_max_degree);
-    }
-
-    hashset
-}
-
-fn calc_degrees(related_paris: &[(u32, u32)], degree: &mut HashMap<u32, u32>) {
-    // clear degree
-    degree.clear();
-    for (i, j) in related_paris.iter() {
-        let cnt = degree.entry(*i).or_insert(0);
-        *cnt += 1;
-        let cnt = degree.entry(*j).or_insert(0);
-        *cnt += 1;
-    }
-}
-
-/// Ties are broken by the smallest sample index so results do not depend on
-/// hash map iteration order
-fn get_sample_with_largest_degree(degree: &HashMap<u32, u32>) -> u32 {
-    degree
-        .iter()
-        .max_by_key(|(k, v)| (**v, std::cmp::Reverse(**k)))
-        .map(|(k, _)| *k)
-        .unwrap_or(0)
-}
-
-fn remove_pairs_with_sample(related_paris: &mut Vec<(u32, u32)>, target_sample: u32) {
-    for (i, j) in related_paris.iter_mut() {
-        if (*i == target_sample) || (*j == target_sample) {
-            // mark for removal;
-            *i = u32::MAX;
-            *j = u32::MAX;
-        }
-    }
-    // consolidate
-    related_paris.retain(|x| !((x.0 == u32::MAX) & (x.1 == u32::MAX)));
-}
-
 fn write_sample_to_keep(
     out: &PathBuf,
     inds: &Individuals,
@@ -175,32 +128,4 @@ fn write_sample_to_keep(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_largest_degree_tie_breaks_by_smallest_index() {
-        let entries = [(7u32, 3u32), (2, 3), (5, 1), (9, 3)];
-        for rot in 0..entries.len() {
-            let mut degree = HashMap::new();
-            for (k, v) in entries.iter().cycle().skip(rot).take(entries.len()) {
-                degree.insert(*k, *v);
-            }
-            assert_eq!(get_sample_with_largest_degree(&degree), 2);
-        }
-    }
-
-    #[test]
-    fn test_samples_to_remove_is_deterministic() {
-        // a chain 0-1-2-3: samples 1 and 2 tie at degree 2
-        let pairs = vec![(0u32, 1u32), (1, 2), (2, 3)];
-        let expected = get_samples_to_remove(pairs.clone());
-        for _ in 0..20 {
-            assert_eq!(get_samples_to_remove(pairs.clone()), expected);
-        }
-        assert_eq!(expected, HashSet::from_iter([1, 2]));
-    }
 }

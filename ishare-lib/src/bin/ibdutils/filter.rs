@@ -1,0 +1,380 @@
+use super::args::*;
+use super::encode::read_ibd;
+use super::IbdUtilsError;
+use super::Result;
+use error_stack::*;
+use ishare::{
+    genome::GenomeInfo,
+    gmap::GeneticMap,
+    indiv::*,
+    share::ibd::filter::{self as flt, IbdPeak},
+    utils::path::output_from_prefix,
+};
+use log::*;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub fn main_filter(args: &Commands) -> Result<()> {
+    if let Commands::Filter {
+        genome_info,
+        sample_lst,
+        fmt,
+        ibd_dir,
+        ihs,
+        ihs_max_pvalue,
+        min_cm,
+        relatedness_threshold,
+        step_bp,
+        trim,
+        n_std,
+        min_hits,
+        min_impact,
+        split,
+        out_prefix,
+    } = args
+    {
+        let _ = env_logger::Builder::new()
+            .filter(None, log::LevelFilter::Info)
+            .format_module_path(false)
+            .try_init();
+
+        info!("read genome toml file");
+        let ginfo =
+            Arc::new(GenomeInfo::from_toml_file(genome_info).change_context(IbdUtilsError::Input)?);
+        info!("read genetic map files");
+        let gmap =
+            Arc::new(GeneticMap::from_genome_info(&ginfo).change_context(IbdUtilsError::Input)?);
+        info!("read samples list file");
+        let (inds, inds_opt) =
+            Individuals::from_txt_file(sample_lst).change_context(IbdUtilsError::Input)?;
+        let ibd = read_ibd(
+            ginfo.clone(),
+            gmap.clone(),
+            Arc::new(inds),
+            inds_opt,
+            ibd_dir,
+            fmt,
+        )?;
+        // individuals after any ploidy conversion
+        let inds = ibd.get_inds().clone();
+        let mut segs = ibd.into_vec();
+        info!("total IBD segment counts: {}", segs.len());
+
+        flt::remove_short_segments(&mut segs, &gmap, *min_cm);
+        let gsize = gmap.get_size_cm().change_context(IbdUtilsError::Library)?;
+        let min_total_cm = gsize * *relatedness_threshold as f32;
+        let removed = flt::prune_high_relatedness(&mut segs, &gmap, min_total_cm);
+        info!(
+            "removed {} highly related samples (total IBD >= {min_total_cm:.3} cM); {} segments left",
+            removed.len(),
+            segs.len()
+        );
+        write_removed_samples(out_prefix, &inds, &removed)?;
+
+        let hits = read_ihs_hits(ihs, *ihs_max_pvalue, &ginfo)?;
+        if hits.is_empty() && (*min_hits > 0) {
+            warn!("no selection test hits; no peak will be removed (see --ihs and --min-hits)");
+        }
+        info!("selection test hits: {}", hits.len());
+
+        let sp = flt::sampling_points(&ginfo, *step_bp);
+        let cov_orig = flt::coverage(&segs, &sp);
+        let peaks = flt::find_peaks(&sp, &cov_orig, &ginfo, &hits, *trim, *n_std)
+            .change_context(IbdUtilsError::Library)?;
+        let selected = flt::select_peaks(&peaks, *min_hits, *min_impact);
+        info!("found {} peaks; removing {}", peaks.len(), selected.len());
+
+        let keep = flt::regions_to_keep(&ginfo, &selected);
+        let mut segs = flt::clip_segments(&segs, &keep);
+        flt::remove_short_segments(&mut segs, &gmap, *min_cm);
+        info!("{} segments left after removing peaks", segs.len());
+        let cov_rmpeaks = flt::coverage(&segs, &sp);
+
+        write_peaks(out_prefix, &ginfo, &peaks, &selected)?;
+        write_coverage(out_prefix, &ginfo, &sp, &cov_orig, &cov_rmpeaks)?;
+
+        let ibd_path =
+            output_from_prefix(out_prefix, "ibd.gz").change_context(IbdUtilsError::Output)?;
+        let map_path =
+            output_from_prefix(out_prefix, "map").change_context(IbdUtilsError::Output)?;
+        if *split {
+            let (ginfo2, gmap2, segs2) = flt::split_at_regions(&ginfo, &gmap, &keep, &segs)
+                .change_context(IbdUtilsError::Library)?;
+            info!("split chromosomes into {} contigs", ginfo2.chromnames.len());
+            flt::write_ibdne_input(&segs2, &ginfo2, &gmap2, &inds, &ibd_path, &map_path)
+        } else {
+            flt::write_ibdne_input(&segs, &ginfo, &gmap, &inds, &ibd_path, &map_path)
+        }
+        .change_context(IbdUtilsError::Output)?;
+        info!("wrote {} and {}", ibd_path.display(), map_path.display());
+    }
+    Ok(())
+}
+
+/// genome-wide positions of iHS sites (from `bcftk ihs` tables) with a
+/// standardized score, and with a p-value below `max_pvalue` if given
+fn read_ihs_hits(
+    paths: &[PathBuf],
+    max_pvalue: Option<f64>,
+    ginfo: &GenomeInfo,
+) -> Result<Vec<u32>> {
+    let mut hits = vec![];
+    for p in paths {
+        let text = std::fs::read_to_string(p)
+            .change_context(IbdUtilsError::Input)
+            .attach_with(|| format!("cannot read iHS table {}", p.display()))?;
+        let mut lines = text.lines();
+        let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+        let col = |name: &str| {
+            header
+                .iter()
+                .position(|x| *x == name)
+                .ok_or(IbdUtilsError::Input)
+                .attach_with(|| format!("column {name} not found in {}", p.display()))
+        };
+        let (c_chrom, c_pos, c_std, c_pval) = (
+            col("Chromosome")?,
+            col("Position")?,
+            col("StdIHS")?,
+            col("PValue")?,
+        );
+        for line in lines {
+            let f: Vec<&str> = line.split('\t').collect();
+            let parse = |i: usize| {
+                f.get(i)
+                    .ok_or(IbdUtilsError::Input)
+                    .attach_with(|| format!("missing field in line: {line}"))
+            };
+            let std: f64 = parse(c_std)?.parse().change_context(IbdUtilsError::Input)?;
+            if std.is_nan() {
+                continue;
+            }
+            if let Some(max_pvalue) = max_pvalue {
+                let pval: f64 = parse(c_pval)?
+                    .parse()
+                    .change_context(IbdUtilsError::Input)?;
+                if pval >= max_pvalue {
+                    continue;
+                }
+            }
+            let chrom = parse(c_chrom)?;
+            let chrid = *ginfo
+                .idx
+                .get(*chrom)
+                .ok_or(IbdUtilsError::Input)
+                .attach_with(|| format!("chromosome {chrom} not in genome info file"))?;
+            let pos: u32 = parse(c_pos)?.parse().change_context(IbdUtilsError::Input)?;
+            hits.push(ginfo.to_gw_pos(chrid, pos - 1));
+        }
+    }
+    hits.sort_unstable();
+    Ok(hits)
+}
+
+fn create_output(prefix: &Path, suffix: &str) -> Result<std::io::BufWriter<std::fs::File>> {
+    let p = output_from_prefix(prefix, suffix).change_context(IbdUtilsError::Output)?;
+    std::fs::File::create(&p)
+        .map(std::io::BufWriter::new)
+        .change_context(IbdUtilsError::Output)
+        .attach_with(|| format!("cannot create output file {}", p.display()))
+}
+
+fn write_removed_samples(
+    prefix: &Path,
+    inds: &Individuals,
+    removed: &ahash::HashSet<u32>,
+) -> Result<()> {
+    let mut f = create_output(prefix, "removed_samples.txt")?;
+    let mut removed: Vec<u32> = removed.iter().copied().collect();
+    removed.sort_unstable();
+    for i in removed {
+        writeln!(f, "{}", inds.v()[i as usize]).change_context(IbdUtilsError::Output)?;
+    }
+    f.flush().change_context(IbdUtilsError::Output)
+}
+
+fn write_peaks(
+    prefix: &Path,
+    ginfo: &GenomeInfo,
+    peaks: &[IbdPeak],
+    selected: &[IbdPeak],
+) -> Result<()> {
+    let mut f = create_output(prefix, "peaks.tsv")?;
+    writeln!(
+        f,
+        "Chromosome\tStart\tEnd\tGwStart\tGwEnd\tNumHits\tImpactIndex\tRemoved"
+    )
+    .change_context(IbdUtilsError::Output)?;
+    for p in peaks {
+        let (chrid, chrname, start) = ginfo.to_chr_pos(p.start);
+        let end = p.end - ginfo.gwstarts[chrid];
+        writeln!(
+            f,
+            "{chrname}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            start + 1,
+            end + 1,
+            p.start,
+            p.end,
+            p.num_hits,
+            p.impact_index,
+            selected.contains(p)
+        )
+        .change_context(IbdUtilsError::Output)?;
+    }
+    f.flush().change_context(IbdUtilsError::Output)
+}
+
+fn write_coverage(
+    prefix: &Path,
+    ginfo: &GenomeInfo,
+    sp: &[u32],
+    cov_orig: &[u32],
+    cov_rmpeaks: &[u32],
+) -> Result<()> {
+    let mut f = create_output(prefix, "cov.tsv")?;
+    writeln!(f, "Chromosome\tPosition\tGwPosition\tCovOrig\tCovRmPeaks")
+        .change_context(IbdUtilsError::Output)?;
+    for ((p, c1), c2) in sp.iter().zip(cov_orig.iter()).zip(cov_rmpeaks.iter()) {
+        let (_, chrname, pos) = ginfo.to_chr_pos(*p);
+        writeln!(f, "{chrname}\t{}\t{p}\t{c1}\t{c2}", pos + 1)
+            .change_context(IbdUtilsError::Output)?;
+    }
+    f.flush().change_context(IbdUtilsError::Output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ishare::share::ibd::ibdset::IbdSet;
+
+    fn testdata() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata")
+    }
+
+    fn run(tmp: &Path, out_prefix: &Path, split: bool) {
+        let sample_lst = tmp.join("samples.txt");
+        let names: Vec<String> = (0..1000).map(|i| i.to_string()).collect();
+        std::fs::write(&sample_lst, names.join("\n")).unwrap();
+        let args = Commands::Filter {
+            genome_info: testdata().join("dir001/genome.toml"),
+            sample_lst,
+            fmt: "tskibd".to_owned(),
+            ibd_dir: testdata().join("dir001/ibd_tskibd"),
+            ihs: vec![testdata().join("dir004/ihs_allel.tsv")],
+            ihs_max_pvalue: None,
+            min_cm: 2.0,
+            relatedness_threshold: 0.5,
+            step_bp: 150,
+            trim: 0.05,
+            n_std: 2.0,
+            min_hits: 1,
+            min_impact: 0.01,
+            split,
+            out_prefix: out_prefix.to_path_buf(),
+        };
+        main_filter(&args).unwrap();
+    }
+
+    fn read_back(ginfo: GenomeInfo, gmap: GeneticMap, ibd_path: &Path) -> IbdSet {
+        let names: Vec<String> = (0..1000).map(|i| i.to_string()).collect();
+        let inds = Individuals::from_str_iter(names.iter().map(|x| x.as_str()));
+        let mut ibd = IbdSet::new(Arc::new(gmap), Arc::new(ginfo), Arc::new(inds));
+        ibd.read_hapibd_file(ibd_path, None).unwrap();
+        ibd
+    }
+
+    /// dir001 with iHS from scikit-allel: the same three peaks as ibdfilter's
+    /// pipeline are removed (testdata/dir004/peaks.tsv)
+    #[test]
+    fn test_filter_dir001() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("res/flt");
+        run(tmp.path(), &prefix, false);
+
+        let peaks = std::fs::read_to_string(tmp.path().join("res/flt.peaks.tsv")).unwrap();
+        let removed: Vec<(u32, u32)> = peaks
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .filter(|f| f[7] == "true")
+            .map(|f| (f[3].parse().unwrap(), f[4].parse().unwrap()))
+            .collect();
+        assert_eq!(peaks.lines().count(), 16);
+        assert_eq!(
+            removed,
+            vec![(1527750, 1615500), (3961200, 4045650), (4390350, 4486650)]
+        );
+        assert!(
+            std::fs::read_to_string(tmp.path().join("res/flt.removed_samples.txt"))
+                .unwrap()
+                .is_empty()
+        );
+
+        let cov = std::fs::read_to_string(tmp.path().join("res/flt.cov.tsv")).unwrap();
+        assert_eq!(cov.lines().count(), 30001);
+        for l in cov.lines().skip(1) {
+            let f: Vec<&str> = l.split('\t').collect();
+            let gw: u32 = f[2].parse().unwrap();
+            if removed.iter().any(|(s, e)| (*s <= gw) && (gw <= *e)) {
+                assert_eq!(f[4], "0", "coverage left in a removed peak: {l}");
+            }
+        }
+
+        let ginfo = GenomeInfo::from_toml_file(testdata().join("dir001/genome.toml")).unwrap();
+        let gmap = GeneticMap::from_genome_info(&ginfo).unwrap();
+        let ibd = read_back(ginfo, gmap, &tmp.path().join("res/flt.ibd.gz"));
+        // same count as ibdfilter's segs_rmpeaks.tsv.gz
+        assert_eq!(ibd.as_slice().len(), 504581);
+    }
+
+    #[test]
+    fn test_filter_dir001_split() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("flt");
+        run(tmp.path(), &prefix, true);
+        let ginfo = GenomeInfo::from_toml_file(testdata().join("dir001/genome.toml")).unwrap();
+        let gmap = GeneticMap::from_genome_info(&ginfo).unwrap();
+
+        // three peaks inside chromosomes: 3 chromosomes become 6 contigs
+        let map = std::fs::read_to_string(tmp.path().join("flt.map")).unwrap();
+        let mut contigs: Vec<&str> = map.lines().map(|l| l.split(' ').next().unwrap()).collect();
+        contigs.dedup();
+        assert_eq!(
+            contigs,
+            vec![
+                "chr1_1",
+                "chr2_1",
+                "chr2_115502",
+                "chr3_1",
+                "chr3_1045652",
+                "chr3_1486652"
+            ]
+        );
+
+        // total cM of contigs: genome size minus removed peaks
+        let mut tot = 0.0f64;
+        for c in contigs.iter() {
+            let last = map
+                .lines()
+                .rfind(|l| l.starts_with(&format!("{c} ")))
+                .unwrap();
+            tot += last.split(' ').nth(2).unwrap().parse::<f64>().unwrap();
+        }
+        let peaks_cm: f64 = [
+            (1527750u32, 1615500u32),
+            (3961200, 4045650),
+            (4390350, 4486650),
+        ]
+        .iter()
+        .map(|(s, e)| (gmap.get_cm(*e + 1) - gmap.get_cm(*s - 1)) as f64)
+        .sum();
+        let expected = gmap.get_size_cm().unwrap() as f64 - peaks_cm;
+        assert!((tot - expected).abs() < 0.05, "{tot} vs {expected}");
+
+        let n_lines = rust_htslib::bgzf::Reader::from_path(tmp.path().join("flt.ibd.gz"))
+            .map(|r| std::io::BufRead::lines(std::io::BufReader::new(r)).count())
+            .unwrap();
+        assert_eq!(n_lines, 504581);
+    }
+}
