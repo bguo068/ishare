@@ -702,8 +702,8 @@ mod tests {
             // Test with segment within genetic map range
             let seg2 = IbdSeg::new(1, 0, 2, 1, 500, 1500, 0);
             let cm_length2 = seg2.get_seg_len_cm(&gmap);
-            // From the calculation, it returns 0.5 cM (1.5 - 1.0), not (1.5 - 0.5)
-            assert_eq!(cm_length2, 0.5);
+            // 1.5 - 0.5 cM
+            assert_eq!(cm_length2, 1.0);
         }
 
         #[test]

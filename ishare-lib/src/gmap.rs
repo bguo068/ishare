@@ -178,12 +178,10 @@ impl GeneticMap {
             Some(x) => *x,
             // the last point of the map, e.g. the last bp of the genome
             None if bp == x1 => return y1,
+            // beyond the map: cM of its last point
             None => {
-                let max_cm = self.get_size_cm().unwrap_or_else(|_| {
-                    unreachable!("get_size_cm should not fail as we checked length")
-                });
-                eprintln!("WARN get_cm: idx={idx}, bp={bp}, cm>={max_cm}");
-                return max_cm;
+                eprintln!("WARN get_cm: idx={idx}, bp={bp}, cm>={y1}");
+                return y1;
             }
         };
         let slope = (y2 - y1) / (x2 - x1) as f32;
@@ -270,6 +268,10 @@ fn test_get_cm_at_and_beyond_last_point() {
     let gmap = GeneticMap::from_vec(vec![(0, 0.0), (999, 10.0), (1000, 10.0), (1999, 20.0)]);
     assert_eq!(gmap.get_cm(0), 0.0);
     assert_eq!(gmap.get_cm(1999), 20.0);
-    // beyond the last point: the size of the map (with a warning)
+    // beyond the last point: cM of the last point (with a warning)
     assert_eq!(gmap.get_cm(2500), 20.0);
+    // for a map not starting at 0 cM, that is not the size of the map
+    let gmap = GeneticMap::from_vec(vec![(500, 0.5), (1500, 1.5)]);
+    assert_eq!(gmap.get_cm(1500), 1.5);
+    assert_eq!(gmap.get_cm(2000), 1.5);
 }
