@@ -35,12 +35,25 @@ enhancing code maintainability and readability.
 
 - `ibdutils filter` (ported from
 [`ibdfilter`](https://github.com/bguo068/ibdfilter)) removes IBD within peaks of
-excess IBD sharing that contain selection signals (e.g. iHS from `bcftk ihs`),
-prunes highly related samples and writes IBDNe input files, optionally splitting
-chromosomes at the removed peaks.
+excess IBD sharing that contain selection signals (iHS from `bcftk ihs`, or
+other tests such as XiR,s via `--hits`), prunes highly related samples and
+writes IBDNe and HapNe-IBD input files, optionally splitting chromosomes at the
+removed peaks; it can also write total IBD per sample pair for network
+clustering. By default every site with a standardized iHS counts as a hit, as in
+ibdfilter; on neutral simulations this removes many peaks, so consider
+`--ihs-alpha 0.05 --ihs-correction bonferroni`. For example:
+
+  ```sh
+  bcftk ihs -g genome.toml chr*.bcf -o ihs.tsv
+  ibdutils filter -g genome.toml -s samples.txt -f hapibd -i ibd_dir \
+      --ihs ihs.tsv --ihs-alpha 0.05 --ihs-correction bonferroni \
+      --split --pair-totals --hapne-dir hapne -o out/filtered
+  ```
 
 - **Command Line Tool:** `ibdutils`
-- **Python Package (work in progress):** `isharepy` for IBD-related classes.
+- **Python Package (work in progress):** `isharepy` for IBD-related classes,
+  including the IBD filtering steps (`Ibd.find_peaks`, `Ibd.remove_peaks`, ...)
+  and `ihs` (see `ishare-py/isharepy.pyi`).
 
 ## Ancestry-Specific IBD 
 
@@ -137,6 +150,10 @@ E.g., `gtencode encode --help`.
 Running tests requires cloning test data from `https://github.com/bguo068/testdata`, 
 which has been added as  a submodule of `ishare` and thus can downloaded by running: 
 `git submodule update --init --recursive`
+
+Tests of the `isharepy` bindings need the module built and installed (e.g.
+`maturin develop --release` in `ishare-py`) plus numpy, pandas and pytest:
+`pytest ishare-py/tests`.
 
 # Citations
 - For functionalities implemented in `ibdutils` used for IBD caller benchmarking, please consider citing:
