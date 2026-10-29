@@ -855,7 +855,7 @@ impl IbdSet {
         let tree = IntervalTree::from_iter(regions.iter().map(|x| (x.to_owned(), ())));
         let gmap = &self.gmap;
         for seg in self.iter() {
-            for element in tree.query(seg.e..seg.i) {
+            for element in tree.query(seg.s..seg.e) {
                 let mut seg = *seg;
                 if seg.s < element.range.start {
                     seg.s = element.range.start;
@@ -2052,6 +2052,34 @@ mod comprehensive_tests {
 
             let result = ibdset.remove_regions(&regions, &mut result_ibdset, None);
             assert!(result.is_ok());
+            // the first segment keeps the part before the region; the second
+            // segment does not touch the region
+            let coords: Vec<(u32, u32)> = result_ibdset.iter().map(|x| x.coords()).collect();
+            assert_eq!(coords, vec![(1000, 2000), (8000, 12000)]);
+        }
+
+        #[test]
+        fn test_remove_regions_splits_segment() {
+            let genome = create_test_genome();
+            let gmap = Arc::new(genome.gmap().clone());
+            let ginfo = Arc::new(genome.ginfo().clone());
+            let inds = Arc::new(create_test_individuals());
+            let mut ibdset = IbdSet::new(gmap.clone(), ginfo.clone(), inds.clone());
+            let mut result_ibdset = IbdSet::new(gmap, ginfo, inds);
+
+            ibdset.add(IbdSeg::new(0, 0, 1, 1, 1000, 9000, 0));
+            ibdset.add(IbdSeg::new(1, 0, 2, 0, 3000, 4000, 0));
+
+            let mut regions = Intervals::new();
+            regions.push(2000..6000);
+
+            ibdset
+                .remove_regions(&regions, &mut result_ibdset, None)
+                .unwrap();
+            // a segment spanning the region is split; one inside it is dropped
+            let mut coords: Vec<(u32, u32)> = result_ibdset.iter().map(|x| x.coords()).collect();
+            coords.sort();
+            assert_eq!(coords, vec![(1000, 2000), (6000, 9000)]);
         }
 
         #[test]
@@ -2071,6 +2099,8 @@ mod comprehensive_tests {
             // With minimum cM threshold
             let result = ibdset.remove_regions(&regions, &mut result_ibdset, Some(2.0));
             assert!(result.is_ok());
+            let gmap = result_ibdset.get_gmap().clone();
+            assert!(result_ibdset.iter().all(|x| x.get_seg_len_cm(&gmap) >= 2.0));
         }
 
         #[test]
@@ -2088,6 +2118,8 @@ mod comprehensive_tests {
 
             let result = ibdset.remove_regions(&regions, &mut result_ibdset, None);
             assert!(result.is_ok());
+            let coords: Vec<(u32, u32)> = result_ibdset.iter().map(|x| x.coords()).collect();
+            assert_eq!(coords, vec![(1000, 5000)]);
         }
     }
 
