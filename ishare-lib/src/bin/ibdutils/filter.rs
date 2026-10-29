@@ -12,7 +12,7 @@ use ishare::{
 };
 use log::*;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 pub fn main_filter(args: &Commands) -> Result<()> {
@@ -23,6 +23,7 @@ pub fn main_filter(args: &Commands) -> Result<()> {
         ibd_dir,
         ihs,
         ihs_max_pvalue,
+        hits: hits_tables,
         min_cm,
         relatedness_threshold,
         step_bp,
@@ -76,9 +77,20 @@ pub fn main_filter(args: &Commands) -> Result<()> {
         let pairs_orig =
             pair_totals.then(|| flt::pair_total_ibd(&segs, &gmap, *min_cm, *pair_min_total_cm));
 
-        let hits = read_ihs_hits(ihs, *ihs_max_pvalue, &ginfo)?;
+        let mut hits = vec![];
+        for p in ihs {
+            read_hits(p, true, *ihs_max_pvalue, &ginfo, &mut hits)?;
+        }
+        for p in hits_tables {
+            read_hits(p, false, None, &ginfo, &mut hits)?;
+        }
+        // a site reported by more than one table is one hit
+        hits.sort_unstable();
+        hits.dedup();
         if hits.is_empty() && (*min_hits > 0) {
-            warn!("no selection test hits; no peak will be removed (see --ihs and --min-hits)");
+            warn!(
+                "no selection test hits; no peak will be removed (see --ihs, --hits and --min-hits)"
+            );
         }
         info!("selection test hits: {}", hits.len());
 
@@ -120,40 +132,42 @@ pub fn main_filter(args: &Commands) -> Result<()> {
     Ok(())
 }
 
-/// genome-wide positions of iHS sites (from `bcftk ihs` tables) with a
-/// standardized score, and with a p-value below `max_pvalue` if given
-fn read_ihs_hits(
-    paths: &[PathBuf],
+/// Append genome-wide positions of selection test hits from a tab-separated
+/// table with a header and `Chromosome` and (1-based) `Position` columns.
+/// For iHS tables from `bcftk ihs` (`is_ihs`), only sites with a standardized
+/// score count, and only those with p-value below `max_pvalue` if given.
+fn read_hits(
+    p: &Path,
+    is_ihs: bool,
     max_pvalue: Option<f64>,
     ginfo: &GenomeInfo,
-) -> Result<Vec<u32>> {
-    let mut hits = vec![];
-    for p in paths {
-        let text = std::fs::read_to_string(p)
-            .change_context(IbdUtilsError::Input)
-            .attach_with(|| format!("cannot read iHS table {}", p.display()))?;
-        let mut lines = text.lines();
-        let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
-        let col = |name: &str| {
-            header
-                .iter()
-                .position(|x| *x == name)
+    hits: &mut Vec<u32>,
+) -> Result<()> {
+    let text = std::fs::read_to_string(p)
+        .change_context(IbdUtilsError::Input)
+        .attach_with(|| format!("cannot read selection test hits from {}", p.display()))?;
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+    let col = |name: &str| {
+        header
+            .iter()
+            .position(|x| *x == name)
+            .ok_or(IbdUtilsError::Input)
+            .attach_with(|| format!("column {name} not found in {}", p.display()))
+    };
+    let (c_chrom, c_pos) = (col("Chromosome")?, col("Position")?);
+    let ihs_cols = match is_ihs {
+        true => Some((col("StdIHS")?, col("PValue")?)),
+        false => None,
+    };
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        let parse = |i: usize| {
+            f.get(i)
                 .ok_or(IbdUtilsError::Input)
-                .attach_with(|| format!("column {name} not found in {}", p.display()))
+                .attach_with(|| format!("missing field in line: {line}"))
         };
-        let (c_chrom, c_pos, c_std, c_pval) = (
-            col("Chromosome")?,
-            col("Position")?,
-            col("StdIHS")?,
-            col("PValue")?,
-        );
-        for line in lines {
-            let f: Vec<&str> = line.split('\t').collect();
-            let parse = |i: usize| {
-                f.get(i)
-                    .ok_or(IbdUtilsError::Input)
-                    .attach_with(|| format!("missing field in line: {line}"))
-            };
+        if let Some((c_std, c_pval)) = ihs_cols {
             let std: f64 = parse(c_std)?.parse().change_context(IbdUtilsError::Input)?;
             if std.is_nan() {
                 continue;
@@ -166,18 +180,23 @@ fn read_ihs_hits(
                     continue;
                 }
             }
-            let chrom = parse(c_chrom)?;
-            let chrid = *ginfo
-                .idx
-                .get(*chrom)
-                .ok_or(IbdUtilsError::Input)
-                .attach_with(|| format!("chromosome {chrom} not in genome info file"))?;
-            let pos: u32 = parse(c_pos)?.parse().change_context(IbdUtilsError::Input)?;
-            hits.push(ginfo.to_gw_pos(chrid, pos - 1));
         }
+        let chrom = parse(c_chrom)?;
+        let chrid = *ginfo
+            .idx
+            .get(*chrom)
+            .ok_or(IbdUtilsError::Input)
+            .attach_with(|| format!("chromosome {chrom} not in genome info file"))?;
+        let pos: u32 = parse(c_pos)?.parse().change_context(IbdUtilsError::Input)?;
+        ensure!(
+            (pos >= 1) && (pos <= ginfo.chromsize[chrid]),
+            IbdUtilsError::Input
+                .into_report()
+                .attach(format!("position out of chromosome range in line: {line}"))
+        );
+        hits.push(ginfo.to_gw_pos(chrid, pos - 1));
     }
-    hits.sort_unstable();
-    Ok(hits)
+    Ok(())
 }
 
 fn create_output(prefix: &Path, suffix: &str) -> Result<std::io::BufWriter<std::fs::File>> {
@@ -288,12 +307,13 @@ fn write_pair_totals(
 mod tests {
     use super::*;
     use ishare::share::ibd::ibdset::IbdSet;
+    use std::path::PathBuf;
 
     fn testdata() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata")
     }
 
-    fn run(tmp: &Path, out_prefix: &Path, split: bool) {
+    fn run(tmp: &Path, out_prefix: &Path, split: bool, ihs: Vec<PathBuf>, hits: Vec<PathBuf>) {
         let sample_lst = tmp.join("samples.txt");
         let names: Vec<String> = (0..1000).map(|i| i.to_string()).collect();
         std::fs::write(&sample_lst, names.join("\n")).unwrap();
@@ -302,8 +322,9 @@ mod tests {
             sample_lst,
             fmt: "tskibd".to_owned(),
             ibd_dir: testdata().join("dir001/ibd_tskibd"),
-            ihs: vec![testdata().join("dir004/ihs_allel.tsv")],
+            ihs,
             ihs_max_pvalue: None,
+            hits,
             min_cm: 2.0,
             relatedness_threshold: 0.5,
             step_bp: 150,
@@ -317,6 +338,67 @@ mod tests {
             out_prefix: out_prefix.to_path_buf(),
         };
         main_filter(&args).unwrap();
+    }
+
+    fn ihs_allel() -> Vec<PathBuf> {
+        vec![testdata().join("dir004/ihs_allel.tsv")]
+    }
+
+    /// (GwStart, GwEnd) of peaks marked as removed
+    fn removed_peaks(peaks_tsv: &Path) -> Vec<(u32, u32)> {
+        std::fs::read_to_string(peaks_tsv)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .filter(|f| f[7] == "true")
+            .map(|f| (f[3].parse().unwrap(), f[4].parse().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn test_read_hits() {
+        let ginfo = GenomeInfo::from_toml_file(testdata().join("dir001/genome.toml")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("ihs.tsv");
+        std::fs::write(
+            &p,
+            "Chromosome\tPosition\tStdIHS\tPValue\n\
+             chr1\t10\tnan\tnan\n\
+             chr2\t1\t2.5\t0.01\n\
+             chr3\t20\t0.1\t0.9\n",
+        )
+        .unwrap();
+        let mut hits = vec![];
+        read_hits(&p, true, None, &ginfo, &mut hits).unwrap();
+        assert_eq!(hits, vec![1_500_000, 3_000_019]);
+        hits.clear();
+        read_hits(&p, true, Some(0.05), &ginfo, &mut hits).unwrap();
+        assert_eq!(hits, vec![1_500_000]);
+        // as a plain hits table, every row counts
+        hits.clear();
+        read_hits(&p, false, None, &ginfo, &mut hits).unwrap();
+        assert_eq!(hits.len(), 3);
+
+        std::fs::write(&p, "Chromosome\tPosition\nchr1\t1500001\n").unwrap();
+        assert!(read_hits(&p, false, None, &ginfo, &mut hits).is_err());
+        std::fs::write(&p, "Chromosome\tPosition\nchrX\t1\n").unwrap();
+        assert!(read_hits(&p, false, None, &ginfo, &mut hits).is_err());
+    }
+
+    /// hits from --hits alone: only the peak containing a hit is removed
+    #[test]
+    fn test_filter_dir001_with_hits_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hits = tmp.path().join("hits.tsv");
+        // inside peak 3961200-4045650 (genome-wide, 0-based) on chr3
+        std::fs::write(&hits, "Chromosome\tPosition\nchr3\t1000001\n").unwrap();
+        let prefix = tmp.path().join("flt");
+        run(tmp.path(), &prefix, false, vec![], vec![hits]);
+        assert_eq!(
+            removed_peaks(&tmp.path().join("flt.peaks.tsv")),
+            vec![(3961200, 4045650)]
+        );
     }
 
     fn read_back(ginfo: GenomeInfo, gmap: GeneticMap, ibd_path: &Path) -> IbdSet {
@@ -333,16 +415,10 @@ mod tests {
     fn test_filter_dir001() {
         let tmp = tempfile::tempdir().unwrap();
         let prefix = tmp.path().join("res/flt");
-        run(tmp.path(), &prefix, false);
+        run(tmp.path(), &prefix, false, ihs_allel(), vec![]);
 
         let peaks = std::fs::read_to_string(tmp.path().join("res/flt.peaks.tsv")).unwrap();
-        let removed: Vec<(u32, u32)> = peaks
-            .lines()
-            .skip(1)
-            .map(|l| l.split('\t').collect::<Vec<_>>())
-            .filter(|f| f[7] == "true")
-            .map(|f| (f[3].parse().unwrap(), f[4].parse().unwrap()))
-            .collect();
+        let removed = removed_peaks(&tmp.path().join("res/flt.peaks.tsv"));
         assert_eq!(peaks.lines().count(), 16);
         assert_eq!(
             removed,
@@ -389,7 +465,7 @@ mod tests {
     fn test_filter_dir001_split() {
         let tmp = tempfile::tempdir().unwrap();
         let prefix = tmp.path().join("flt");
-        run(tmp.path(), &prefix, true);
+        run(tmp.path(), &prefix, true, ihs_allel(), vec![]);
         let ginfo = GenomeInfo::from_toml_file(testdata().join("dir001/genome.toml")).unwrap();
         let gmap = GeneticMap::from_genome_info(&ginfo).unwrap();
 

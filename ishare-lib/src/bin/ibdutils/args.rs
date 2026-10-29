@@ -216,6 +216,11 @@ pub enum Commands {
         /// Only count iHS sites with p-value below this value as hits
         #[arg(long)]
         ihs_max_pvalue: Option<f64>,
+        /// Tab-separated tables of other selection test hits (e.g.
+        /// significant XiR,s sites) with a header and `Chromosome` and
+        /// 1-based `Position` columns; every row is a hit
+        #[arg(long)]
+        hits: Vec<PathBuf>,
         /// Segments shorter than this (cM) are dropped, both before pruning
         /// and after removing peaks
         #[arg(long, default_value_t = 2.0)]
