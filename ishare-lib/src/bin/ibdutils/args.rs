@@ -265,19 +265,6 @@ pub enum Commands {
         /// {prefix}.pairs.tsv
         #[arg(long, default_value_t = 0.0)]
         pair_min_total_cm: f64,
-        /// Also write HapNe-IBD input files (regions.txt, HIST/*.ibd.hist and
-        /// config.ini, with u_min from --min-cm) to this folder, using split
-        /// contigs if --split is given
-        #[arg(long)]
-        hapne_dir: Option<PathBuf>,
-        /// Contigs whose IBD spans less than this (cM) are left out of the
-        /// HapNe-IBD regions
-        #[arg(long, default_value_t = 20.0)]
-        hapne_min_contig_cm: f32,
-        /// Samples are pseudo-diploids made of two haploid genomes (HapNe-IBD
-        /// config)
-        #[arg(long, default_value_t = false)]
-        hapne_pseudo_diploid: bool,
         /// Output prefix: writes {prefix}.removed_samples.txt,
         /// {prefix}.peaks.tsv, {prefix}.cov.tsv and IBDNe input files
         /// {prefix}.ibd.gz and {prefix}.map

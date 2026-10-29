@@ -36,9 +36,6 @@ pub fn main_filter(args: &Commands) -> Result<()> {
         split,
         pair_totals,
         pair_min_total_cm,
-        hapne_dir,
-        hapne_min_contig_cm,
-        hapne_pseudo_diploid,
         out_prefix,
     } = args
     {
@@ -153,17 +150,6 @@ pub fn main_filter(args: &Commands) -> Result<()> {
         flt::write_ibdne_input(&segs, &ginfo, &gmap, &inds, &ibd_path, &map_path)
             .change_context(IbdUtilsError::Output)?;
         info!("wrote {} and {}", ibd_path.display(), map_path.display());
-        if let Some(hapne_dir) = hapne_dir {
-            let config = flt::HapneConfig {
-                population_name: "pop1",
-                pseudo_diploid: *hapne_pseudo_diploid,
-                min_cm: *min_cm,
-                min_contig_cm: *hapne_min_contig_cm,
-            };
-            flt::write_hapne_input(&segs, &ginfo, &gmap, &config, hapne_dir)
-                .change_context(IbdUtilsError::Output)?;
-            info!("wrote HapNe-IBD input files to {}", hapne_dir.display());
-        }
     }
     Ok(())
 }
@@ -364,9 +350,6 @@ mod tests {
             split,
             pair_totals: !split,
             pair_min_total_cm: 2.0,
-            hapne_dir: split.then(|| tmp.join("hapne")),
-            hapne_min_contig_cm: 20.0,
-            hapne_pseudo_diploid: false,
             out_prefix: out_prefix.to_path_buf(),
         };
         main_filter(&args).unwrap();
@@ -455,9 +438,6 @@ mod tests {
             split: false,
             pair_totals: false,
             pair_min_total_cm: 0.0,
-            hapne_dir: None,
-            hapne_min_contig_cm: 20.0,
-            hapne_pseudo_diploid: false,
             out_prefix: prefix.clone(),
         };
         main_filter(&args).unwrap();
@@ -592,45 +572,6 @@ mod tests {
         .sum();
         let expected = gmap.get_size_cm().unwrap() as f64 - peaks_cm;
         assert!((tot - expected).abs() < 0.05, "{tot} vs {expected}");
-
-        // HapNe-IBD regions: contigs 2 (chr2_1, ~1.9 cM) and 6 (chr3_1486652,
-        // ~0.9 cM) span less than 20 cM
-        let regions = std::fs::read_to_string(tmp.path().join("hapne/regions.txt")).unwrap();
-        let chr_ids: Vec<&str> = regions
-            .lines()
-            .skip(1)
-            .map(|l| l.split('\t').next().unwrap())
-            .collect();
-        assert_eq!(chr_ids, vec!["1", "3", "4", "5"]);
-        let mut n_hist = 0;
-        for l in regions.lines().skip(1) {
-            let name = l.split('\t').nth(3).unwrap();
-            let hist =
-                std::fs::read_to_string(tmp.path().join(format!("hapne/HIST/{name}.ibd.hist")))
-                    .unwrap();
-            n_hist += hist
-                .lines()
-                .map(|x| x.split('\t').nth(2).unwrap().parse::<usize>().unwrap())
-                .sum::<usize>();
-        }
-        // every segment on those contigs is counted once
-        let kept = ["chr1_1", "chr2_115502", "chr3_1", "chr3_1045652"];
-        let ibd_lines: Vec<String> =
-            rust_htslib::bgzf::Reader::from_path(tmp.path().join("flt.ibd.gz"))
-                .map(|r| {
-                    std::io::BufRead::lines(std::io::BufReader::new(r))
-                        .map(|x| x.unwrap())
-                        .collect()
-                })
-                .unwrap();
-        let n_kept = ibd_lines
-            .iter()
-            .filter(|l| kept.contains(&l.split('\t').nth(4).unwrap()))
-            .count();
-        assert_eq!(n_hist, n_kept);
-        assert!(std::fs::read_to_string(tmp.path().join("hapne/config.ini"))
-            .unwrap()
-            .contains("u_min = 0.02\nnb_samples = 500\n"));
 
         let n_lines = rust_htslib::bgzf::Reader::from_path(tmp.path().join("flt.ibd.gz"))
             .map(|r| std::io::BufRead::lines(std::io::BufReader::new(r)).count())

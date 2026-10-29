@@ -99,7 +99,7 @@ def test_peaks_and_removal(ibd):
     assert ((expected.end - res.end).between(0, 1)).all()
 
 
-def test_split_and_ne_inputs(ibd, tmp_path):
+def test_split_and_ibdne_input(ibd, tmp_path):
     ibd.remove_short_segments(2.0)
     hits = np.loadtxt(DIR004 / "peaks_hits.txt", dtype=np.uint32)
     peaks = ibd.find_peaks(150, hits)
@@ -123,10 +123,6 @@ def test_split_and_ne_inputs(ibd, tmp_path):
     assert len(df) == len(segs["Cm"])
     assert set(df[4]) <= set(contigs["Name"])
 
-    ibd.write_hapne_input(str(tmp_path / "hapne"), min_cm=2.5)
-    regions = pd.read_csv(tmp_path / "hapne/regions.txt", sep="\t")
-    assert list(regions.CHR) == [1, 3, 4, 5]
-    assert "u_min = 0.025" in (tmp_path / "hapne/config.ini").read_text()
 
 
 def test_ihs_matches_scikit_allel(genome):

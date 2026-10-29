@@ -537,26 +537,6 @@ impl Ibd {
         .map_err(convert_err)
     }
 
-    /// write HapNe-IBD input files (regions.txt, HIST/*.ibd.hist, config.ini)
-    #[pyo3(signature = (out_dir, pseudo_diploid=false, min_cm=2.0, min_contig_cm=20.0, population_name="pop1"))]
-    fn write_hapne_input(
-        &self,
-        out_dir: &str,
-        pseudo_diploid: bool,
-        min_cm: f32,
-        min_contig_cm: f32,
-        population_name: &str,
-    ) -> PyResult<()> {
-        let config = flt::HapneConfig {
-            population_name,
-            pseudo_diploid,
-            min_cm,
-            min_contig_cm,
-        };
-        flt::write_hapne_input(&self.ibd, &self.ginfo, &self.gmap, &config, out_dir)
-            .map_err(convert_err)
-    }
-
     fn cmp_with(&self) {}
 }
 

@@ -220,19 +220,6 @@ class Ibd:
         PLINK map of each chromosome/contig
         """
         ...
-    def write_hapne_input(
-        self,
-        out_dir: str,
-        pseudo_diploid: bool = False,
-        min_cm: float = 2.0,
-        min_contig_cm: float = 20.0,
-        population_name: str = "pop1",
-    ) -> None:
-        """
-        Write HapNe-IBD input files to `out_dir`: regions.txt,
-        HIST/{NAME}.ibd.hist (0.005 Morgan bins) and config.ini
-        """
-        ...
 
 def ihs(
     ginfo: GInfo,

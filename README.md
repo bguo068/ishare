@@ -37,7 +37,7 @@ enhancing code maintainability and readability.
 [`ibdfilter`](https://github.com/bguo068/ibdfilter)) removes IBD within peaks of
 excess IBD sharing that contain selection signals (iHS from `bcftk ihs`, or
 sites from other tests via `--hits`), prunes highly related samples and
-writes IBDNe and HapNe-IBD input files, optionally splitting chromosomes at the
+writes IBDNe input files, optionally splitting chromosomes at the
 removed peaks; it can also write total IBD per sample pair for network
 clustering. By default every site with a standardized iHS counts as a hit, as in
 ibdfilter; on neutral simulations this removes many peaks, so consider
@@ -47,7 +47,7 @@ ibdfilter; on neutral simulations this removes many peaks, so consider
   bcftk ihs -g genome.toml chr*.bcf -o ihs.tsv
   ibdutils filter -g genome.toml -s samples.txt -f hapibd -i ibd_dir \
       --ihs ihs.tsv --ihs-alpha 0.05 --ihs-correction bonferroni \
-      --split --pair-totals --hapne-dir hapne -o out/filtered
+      --split --pair-totals -o out/filtered
   ```
 
 - **Command Line Tool:** `ibdutils`
