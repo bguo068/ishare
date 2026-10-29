@@ -36,7 +36,7 @@ enhancing code maintainability and readability.
 - `ibdutils filter` (ported from
 [`ibdfilter`](https://github.com/bguo068/ibdfilter)) removes IBD within peaks of
 excess IBD sharing that contain selection signals (iHS from `bcftk ihs`, or
-other tests such as XiR,s via `--hits`), prunes highly related samples and
+sites from other tests via `--hits`), prunes highly related samples and
 writes IBDNe and HapNe-IBD input files, optionally splitting chromosomes at the
 removed peaks; it can also write total IBD per sample pair for network
 clustering. By default every site with a standardized iHS counts as a hit, as in

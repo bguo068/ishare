@@ -144,30 +144,6 @@ class Ibd:
         array. The returned dictionary can be convert to Pandas.DataFrame cheaply
         """
         ...
-    def get_xirs(
-        self, vcf_files: List[str], min_maf: float, method: int
-    ) -> Dict[str, ndarray]:
-        """
-        get Xir,S statistics table.
-
-        #### Arguments
-        - `vcf_files`: a list of vcf files, the length can be 1 or multiple. The
-        purpose is to calculate of allele frequency from genotype data. The
-        position of the sites will be canctenated from all VCF files. Only
-        biallelic SNPs are considered.
-        - `min_maf`: sites with minor allele freqeuncy lower than `min_maf` will
-        be excluded
-        - `method`: can be 1 or 2. `1` indicate the methods used in isorelate
-        paper; `2` is an modified, experimental statistics.
-
-
-        #### Return
-        a python dictionary, which has keys: 'ChrId', 'ChrPos', "GwPos", "Raw",
-        "Xirs", and "Pvalue", and each of the corresponding values is a 1-d
-        numpy array. The returned dictionary can be convert to Pandas.DataFrame
-        without much memory allocation.
-        """
-        ...
 
     # IBD filtering for selection correction (ported from ibdfilter). Positions
     # named Gw* are genome-wide and 0-based; Start/End are chromosome-level and

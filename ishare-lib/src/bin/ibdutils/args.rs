@@ -224,8 +224,8 @@ pub enum Commands {
         /// Multiple testing correction of iHS p-values for --ihs-alpha
         #[arg(long, value_enum, default_value_t = PvalueCorrection::None)]
         ihs_correction: PvalueCorrection,
-        /// Tab-separated tables of other selection test hits (e.g.
-        /// significant XiR,s sites) with a header and `Chromosome` and
+        /// Tab-separated tables of other selection test hits with a header
+        /// and `Chromosome` and
         /// 1-based `Position` columns; every row is a hit
         #[arg(long)]
         hits: Vec<PathBuf>,

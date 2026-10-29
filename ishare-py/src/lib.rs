@@ -4,7 +4,7 @@ use ahash::{AHashSet, HashMap};
 
 use ishare::{
     genome::GenomeInfo,
-    genotype::{afreq::get_afreq_from_vcf_genome_wide, rare::GenotypeRecords},
+    genotype::rare::GenotypeRecords,
     gmap::GeneticMap,
     indiv::Individuals,
     share::{
@@ -12,16 +12,13 @@ use ishare::{
             coverage::CovCounter,
             filter::{self as flt, IbdPeak},
             ibdseg::IbdSeg,
-            ibdset::{IbdSet, IbdSetPloidyStatus, IbdSetSortStatus},
+            ibdset::{IbdSet, IbdSetSortStatus},
         },
         mat::NamedMatrix,
         pairs::PairChunkIter,
     },
     site::Sites,
-    stat::{
-        ihs::{adjust_pvalues as adjust, ihs_from_vcfs, IhsParams, PvalueCorrection},
-        xirs::{XirsBuilder, XirsBuilder2},
-    },
+    stat::ihs::{adjust_pvalues as adjust, ihs_from_vcfs, IhsParams, PvalueCorrection},
     utils::path::from_prefix,
     vcf::read_vcf,
 };
@@ -200,7 +197,6 @@ struct Ibd {
     ginfo: Arc<GenomeInfo>,
     inds: Arc<Individuals>,
     ibd: Vec<IbdSeg>,
-    ploidy_status: IbdSetPloidyStatus,
     sort_status: IbdSetSortStatus,
 }
 #[pymethods]
@@ -242,14 +238,13 @@ impl Ibd {
         ibdset.sort_by_haplotypes();
         ibdset.infer_ploidy();
 
-        let (ibd, ps, ss) = ibdset.into_parts();
+        let (ibd, _, ss) = ibdset.into_parts();
 
         Ok(Ibd {
             gmap,
             ginfo,
             inds,
             ibd,
-            ploidy_status: ps,
             sort_status: ss,
         })
     }
@@ -280,62 +275,6 @@ impl Ibd {
         dict.set_item("GwPos", gw_bp.into_pyarray(py))?;
         dict.set_item("Coverage", cov.into_pyarray(py))?;
         Ok(dict.unbind())
-    }
-
-    fn get_xirs<'py>(
-        &mut self,
-        py: Python<'py>,
-        vcf_files: Vec<String>,
-        min_maf: f32,
-        method: u32,
-    ) -> PyResult<Py<PyDict>> {
-        // get allele frequency and site postion vectors from the vec files
-        let mut pos_afreq_vec =
-            get_afreq_from_vcf_genome_wide(&vcf_files, &self.ginfo).map_err(convert_err)?;
-
-        // remove sites of low minor allele frequency
-        pos_afreq_vec.retain(|x| (x.1 >= min_maf) && (x.1 <= 1.0 - min_maf));
-
-        let afrq: Vec<_> = pos_afreq_vec
-            .iter()
-            .map(|(_pos, afreq)| *afreq as f64)
-            .collect();
-        let site_pos: Vec<_> = pos_afreq_vec.iter().map(|(pos, _afreq)| *pos).collect();
-
-        let mut ibdvec = vec![];
-        std::mem::swap(&mut self.ibd, &mut ibdvec);
-        let mut ibdset = IbdSet::new(self.gmap.clone(), self.ginfo.clone(), self.inds.clone());
-        ibdset.update_parts(ibdvec, self.ploidy_status, self.sort_status);
-        dbg!(self.ploidy_status);
-
-        // calculate xirs stats
-        let xirs_res = match method {
-            1 => XirsBuilder::new(afrq, site_pos, &ibdset)
-                .map_err(convert_err)?
-                .finish(),
-            2 => XirsBuilder2::new(afrq, site_pos, &ibdset)
-                .map_err(convert_err)?
-                .finish(),
-            _ => {
-                return Err(PyErr::new::<PyValueError, _>(format!(
-                    "method: {method} is not implemented"
-                )));
-            }
-        }
-        .map_err(convert_err)?;
-
-        // return ibd vec back to PyIbdSet
-        self.ibd = ibdset.into_parts().0;
-
-        let res_dict: Bound<'_, PyDict> = PyDict::new(py);
-        res_dict.set_item("ChrId", xirs_res.chr_id.into_pyarray(py))?;
-        res_dict.set_item("ChrPos", xirs_res.chr_pos.into_pyarray(py))?;
-        res_dict.set_item("GwPos", xirs_res.gw_pos.into_pyarray(py))?;
-        res_dict.set_item("Raw", xirs_res.raw.into_pyarray(py))?;
-        res_dict.set_item("Xirs", xirs_res.xirs.into_pyarray(py))?;
-        res_dict.set_item("Pvalue", xirs_res.pval.into_pyarray(py))?;
-
-        Ok(res_dict.unbind())
     }
 
     /// remove segments shorter than `min_cm`

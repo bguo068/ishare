@@ -4,7 +4,6 @@ use crate::container::intervals::Intervals;
 use crate::container::intervaltree::IntervalTree;
 use crate::genome::GenomeInfo;
 use crate::share::ibd::coverage::CovCounter;
-use crate::stat::xirs::XirsResult;
 pub struct IbdPeakFinder<'a> {
     ginfo: &'a GenomeInfo,
     pos: Vec<u32>,
@@ -115,56 +114,4 @@ impl<'a> IbdPeakFinder<'a> {
         }
         peaks
     }
-}
-
-pub fn filter_peaks(peaks: &Intervals<u32>, xirs: &XirsResult) -> Intervals<u32> {
-    struct RankedPvalue {
-        oid: usize,
-        pval: f64,
-        rank: usize,
-    }
-
-    // adjust p values
-    let n = xirs.pval.len();
-    let mut pvalues = Vec::<RankedPvalue>::with_capacity(n);
-    for (i, pval) in xirs.pval.iter().enumerate() {
-        pvalues.push(RankedPvalue {
-            oid: i,
-            pval: *pval,
-            rank: 0,
-        })
-    }
-
-    pvalues.sort_by(|a, b| {
-        a.pval
-            .partial_cmp(&b.pval)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    pvalues.iter_mut().enumerate().for_each(|(i, x)| {
-        x.rank = i;
-        x.pval = x.pval * n as f64 / x.rank as f64;
-    });
-
-    pvalues.sort_by_key(|x| x.oid);
-
-    // hits
-    let tree = IntervalTree::from_iter(
-        pvalues
-            .iter()
-            .zip(xirs.gw_pos.iter())
-            .map(|(rp, gwpos)| (rp.pval < 0.05, gwpos))
-            .filter(|x| x.0)
-            .map(|x| (*x.1..(*x.1 + 1), ())),
-    );
-
-    // peak regions contains hits
-    let mut filt_peaks = Intervals::new();
-
-    peaks
-        .iter()
-        .filter(|r| tree.query((*r).clone()).count() > 0)
-        .for_each(|r| filt_peaks.push(r.to_owned()));
-
-    filt_peaks
 }
