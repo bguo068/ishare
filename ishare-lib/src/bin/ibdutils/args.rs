@@ -257,17 +257,28 @@ pub enum Commands {
         /// contig of its own in the IBDNe input files
         #[arg(long, default_value_t = false)]
         split: bool,
-        /// Also write total IBD of each sample pair before and after removing
-        /// peaks to {prefix}.pairs.tsv (e.g. for network clustering)
+        /// Do not write total IBD matrices
         #[arg(long, default_value_t = false)]
-        pair_totals: bool,
-        /// Leave out pairs whose total IBD (cM) is below this value in
-        /// {prefix}.pairs.tsv
-        #[arg(long, default_value_t = 0.0)]
-        pair_min_total_cm: f64,
-        /// Output prefix: writes {prefix}.removed_samples.txt,
-        /// {prefix}.peaks.tsv, {prefix}.cov.tsv and IBDNe input files
-        /// {prefix}.ibd.gz and {prefix}.map
+        skip_ibd_matrix: bool,
+        /// Total IBD matrices: only sum segments of at least this length (cM)
+        #[arg(long)]
+        mat_min_seg_cm: Option<f32>,
+        /// Total IBD matrices: only sum segments shorter than this (cM)
+        #[arg(long)]
+        mat_max_seg_cm: Option<f32>,
+        /// Total IBD matrices: set pair totals below this (cM) to 0
+        #[arg(long)]
+        mat_min_total_cm: Option<f64>,
+        /// Total IBD matrices: set pair totals of at least this (cM) to 0
+        #[arg(long)]
+        mat_max_total_cm: Option<f64>,
+        /// Output prefix. Writes {prefix}.removed_samples.txt, {prefix}.peaks.tsv,
+        /// {prefix}.cov.tsv, and for IBD before (orig) and after (rmpeaks)
+        /// removing peaks: IBDNe input {prefix}.{orig,rmpeaks}.ibd.gz and
+        /// {prefix}.{orig,rmpeaks}.map (rmpeaks split with --split), and total
+        /// IBD matrices {prefix}.{orig,rmpeaks}.ibdmat.tsv.gz over the samples
+        /// sharing IBD (read with pandas `read_csv(path, sep="\t",
+        /// index_col=0)`, e.g. for igraph `Graph.Weighted_Adjacency`)
         #[arg(short = 'o', long, default_value = "ibd_filter")]
         out_prefix: PathBuf,
     },

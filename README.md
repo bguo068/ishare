@@ -34,20 +34,35 @@ been integrated to improve various IBD processing and analysis functionalities,
 enhancing code maintainability and readability.
 
 - `ibdutils filter` (ported from
-[`ibdfilter`](https://github.com/bguo068/ibdfilter)) removes IBD within peaks of
-excess IBD sharing that contain selection signals (iHS from `bcftk ihs`, or
-sites from other tests via `--hits`), prunes highly related samples and
-writes IBDNe input files, optionally splitting chromosomes at the
-removed peaks; it can also write total IBD per sample pair for network
-clustering. By default every site with a standardized iHS counts as a hit, as in
-ibdfilter; on neutral simulations this removes many peaks, so consider
+[`ibdfilter`](https://github.com/bguo068/ibdfilter) and Python `ibdutils`)
+removes IBD within peaks of excess IBD sharing that contain selection signals
+(iHS from `bcftk ihs`, or sites from other tests via `--hits`) after pruning
+highly related samples. For IBD before (`orig`) and after (`rmpeaks`) removing
+peaks, it writes IBDNe input files (`{prefix}.{orig,rmpeaks}.ibd.gz` and
+`.map`; `rmpeaks` split into contigs at removed peaks with `--split`) and total
+IBD matrices (`{prefix}.{orig,rmpeaks}.ibdmat.tsv.gz`) for network clustering.
+By default every site with a standardized iHS counts as a hit, as in ibdfilter;
+on neutral simulations this removes many peaks, so consider
 `--ihs-alpha 0.05 --ihs-correction bonferroni`. For example:
 
   ```sh
   bcftk ihs -g genome.toml chr*.bcf -o ihs.tsv
   ibdutils filter -g genome.toml -s samples.txt -f hapibd -i ibd_dir \
       --ihs ihs.tsv --ihs-alpha 0.05 --ihs-correction bonferroni \
-      --split --pair-totals -o out/filtered
+      --split -o out/flt
+  # Ne with IBDNe, for both versions
+  for x in orig rmpeaks; do
+      gzip -dc out/flt.$x.ibd.gz | java -jar ibdne.jar map=out/flt.$x.map out=out/flt.$x
+  done
+  ```
+
+  ```python
+  # communities with infomap, for both versions
+  import igraph, pandas as pd
+  for x in ["orig", "rmpeaks"]:
+      m = pd.read_csv(f"out/flt.{x}.ibdmat.tsv.gz", sep="\t", index_col=0)
+      g = igraph.Graph.Weighted_Adjacency((m * m).values, mode="undirected")
+      membership = g.community_infomap(edge_weights="weight", trials=100).membership
   ```
 
 - **Command Line Tool:** `ibdutils`

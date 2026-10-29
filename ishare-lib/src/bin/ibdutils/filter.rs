@@ -34,8 +34,11 @@ pub fn main_filter(args: &Commands) -> Result<()> {
         min_hits,
         min_impact,
         split,
-        pair_totals,
-        pair_min_total_cm,
+        skip_ibd_matrix,
+        mat_min_seg_cm,
+        mat_max_seg_cm,
+        mat_min_total_cm,
+        mat_max_total_cm,
         out_prefix,
     } = args
     {
@@ -76,18 +79,6 @@ pub fn main_filter(args: &Commands) -> Result<()> {
             segs.len()
         );
         write_removed_samples(out_prefix, &inds, &removed)?;
-        let pairs_orig = pair_totals.then(|| {
-            flt::pair_total_ibd(
-                &segs,
-                &gmap,
-                &flt::TotalIbdFilter {
-                    min_seg_cm: Some(*min_cm),
-                    min_total_cm: Some(*pair_min_total_cm),
-                    ..Default::default()
-                },
-            )
-        });
-
         let mut ihs_sites = vec![];
         for p in ihs {
             ihs_sites.extend(read_sites(p, true, &ginfo)?);
@@ -131,42 +122,46 @@ pub fn main_filter(args: &Commands) -> Result<()> {
         info!("found {} peaks; removing {}", peaks.len(), selected.len());
 
         let keep = flt::regions_to_keep(&ginfo, &selected);
-        let mut segs = flt::clip_segments(&segs, &keep);
-        flt::remove_short_segments(&mut segs, &gmap, *min_cm);
-        info!("{} segments left after removing peaks", segs.len());
-        let cov_rmpeaks = flt::coverage(&segs, &sp);
+        let mut rmpeaks = flt::clip_segments(&segs, &keep);
+        flt::remove_short_segments(&mut rmpeaks, &gmap, *min_cm);
+        info!("{} segments left after removing peaks", rmpeaks.len());
+        let cov_rmpeaks = flt::coverage(&rmpeaks, &sp);
 
         write_peaks(out_prefix, &ginfo, &peaks, &selected)?;
         write_coverage(out_prefix, &ginfo, &sp, &cov_orig, &cov_rmpeaks)?;
-        if let Some(pairs_orig) = pairs_orig {
-            let pairs_rmpeaks = flt::pair_total_ibd(
-                &segs,
-                &gmap,
-                &flt::TotalIbdFilter {
-                    min_seg_cm: Some(*min_cm),
-                    min_total_cm: Some(*pair_min_total_cm),
-                    ..Default::default()
-                },
-            );
-            write_pair_totals(out_prefix, &inds, &pairs_orig, &pairs_rmpeaks)?;
+
+        // IBDNe input before (orig) and after (rmpeaks) removing peaks, as
+        // Python ibdutils' IbdNeRunner writes {label}_orig and {label}_rmpeaks
+        write_ibdne(out_prefix, "orig", &segs, &ginfo, &gmap, &inds)?;
+        if *split {
+            let (ginfo2, gmap2, segs2) = flt::split_at_regions(&ginfo, &gmap, &keep, &rmpeaks)
+                .change_context(IbdUtilsError::Library)?;
+            info!("split chromosomes into {} contigs", ginfo2.chromnames.len());
+            write_ibdne(out_prefix, "rmpeaks", &segs2, &ginfo2, &gmap2, &inds)?;
+        } else {
+            write_ibdne(out_prefix, "rmpeaks", &rmpeaks, &ginfo, &gmap, &inds)?;
         }
 
-        let ibd_path =
-            output_from_prefix(out_prefix, "ibd.gz").change_context(IbdUtilsError::Output)?;
-        let map_path =
-            output_from_prefix(out_prefix, "map").change_context(IbdUtilsError::Output)?;
-        let (ginfo, gmap, segs) = match *split {
-            true => {
-                let (ginfo2, gmap2, segs2) = flt::split_at_regions(&ginfo, &gmap, &keep, &segs)
-                    .change_context(IbdUtilsError::Library)?;
-                info!("split chromosomes into {} contigs", ginfo2.chromnames.len());
-                (Arc::new(ginfo2), Arc::new(gmap2), segs2)
+        // total IBD matrices for network clustering (e.g. igraph infomap), over
+        // the samples sharing IBD before removing peaks, as Python ibdutils'
+        // make_ibd_matrix
+        if !*skip_ibd_matrix {
+            let filter = flt::TotalIbdFilter {
+                min_seg_cm: *mat_min_seg_cm,
+                max_seg_cm: *mat_max_seg_cm,
+                min_total_cm: *mat_min_total_cm,
+                max_total_cm: *mat_max_total_cm,
+            };
+            let samples = flt::samples_sharing_ibd(&segs);
+            for (label, s) in [("orig", &segs), ("rmpeaks", &rmpeaks)] {
+                let p = output_from_prefix(out_prefix, &format!("{label}.ibdmat.tsv.gz"))
+                    .change_context(IbdUtilsError::Output)?;
+                flt::total_ibd_matrix(s, &gmap, &samples, &filter)
+                    .write_tsv(&inds, &p)
+                    .change_context(IbdUtilsError::Output)?;
+                info!("wrote {} ({} samples)", p.display(), samples.len());
             }
-            false => (ginfo, gmap, segs),
-        };
-        flt::write_ibdne_input(&segs, &ginfo, &gmap, &inds, &ibd_path, &map_path)
-            .change_context(IbdUtilsError::Output)?;
-        info!("wrote {} and {}", ibd_path.display(), map_path.display());
+        }
     }
     Ok(())
 }
@@ -301,37 +296,28 @@ fn write_coverage(
     f.flush().change_context(IbdUtilsError::Output)
 }
 
-/// total IBD of each pair (sorted by pair) before and after removing peaks;
-/// 0 where a pair is not in a list
-fn write_pair_totals(
+/// IBDNe input files {prefix}.{label}.ibd.gz and {prefix}.{label}.map
+fn write_ibdne(
     prefix: &Path,
+    label: &str,
+    segs: &[ishare::share::ibd::ibdseg::IbdSeg],
+    ginfo: &GenomeInfo,
+    gmap: &GeneticMap,
     inds: &Individuals,
-    orig: &[((u32, u32), f64)],
-    rmpeaks: &[((u32, u32), f64)],
 ) -> Result<()> {
-    let mut f = create_output(prefix, "pairs.tsv")?;
-    writeln!(f, "Id1\tId2\tTotalCmOrig\tTotalCmRmPeaks").change_context(IbdUtilsError::Output)?;
-    let names = inds.v();
-    let (mut a, mut b) = (orig.iter().peekable(), rmpeaks.iter().peekable());
-    loop {
-        let (pair, x, y) = match (a.peek(), b.peek()) {
-            (None, None) => break,
-            (Some(p), Some(q)) if p.0 == q.0 => (p.0, p.1, q.1),
-            (Some(p), Some(q)) if p.0 < q.0 => (p.0, p.1, 0.0),
-            (Some(p), None) => (p.0, p.1, 0.0),
-            (_, Some(q)) => (q.0, 0.0, q.1),
-        };
-        if a.peek().map(|p| p.0) == Some(pair) {
-            a.next();
-        }
-        if b.peek().map(|q| q.0) == Some(pair) {
-            b.next();
-        }
-        let (i, j) = pair;
-        writeln!(f, "{}\t{}\t{x}\t{y}", names[i as usize], names[j as usize])
-            .change_context(IbdUtilsError::Output)?;
-    }
-    f.flush().change_context(IbdUtilsError::Output)
+    let ibd_path = output_from_prefix(prefix, &format!("{label}.ibd.gz"))
+        .change_context(IbdUtilsError::Output)?;
+    let map_path = output_from_prefix(prefix, &format!("{label}.map"))
+        .change_context(IbdUtilsError::Output)?;
+    flt::write_ibdne_input(segs, ginfo, gmap, inds, &ibd_path, &map_path)
+        .change_context(IbdUtilsError::Output)?;
+    info!(
+        "wrote {} segments to {} and {}",
+        segs.len(),
+        ibd_path.display(),
+        map_path.display()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -365,8 +351,11 @@ mod tests {
             min_hits: 1,
             min_impact: 0.01,
             split,
-            pair_totals: !split,
-            pair_min_total_cm: 2.0,
+            skip_ibd_matrix: split,
+            mat_min_seg_cm: Some(2.0),
+            mat_max_seg_cm: None,
+            mat_min_total_cm: Some(2.0),
+            mat_max_total_cm: None,
             out_prefix: out_prefix.to_path_buf(),
         };
         main_filter(&args).unwrap();
@@ -453,8 +442,11 @@ mod tests {
             min_hits: 0,
             min_impact: 0.01,
             split: false,
-            pair_totals: false,
-            pair_min_total_cm: 0.0,
+            skip_ibd_matrix: true,
+            mat_min_seg_cm: None,
+            mat_max_seg_cm: None,
+            mat_min_total_cm: None,
+            mat_max_total_cm: None,
             out_prefix: prefix.clone(),
         };
         main_filter(&args).unwrap();
@@ -468,7 +460,7 @@ mod tests {
         let gmap = GeneticMap::from_genome_info(&ginfo).unwrap();
         let (inds, _) = Individuals::from_txt_file(testdata().join("dir001/sample.list")).unwrap();
         let mut ibd = IbdSet::new(Arc::new(gmap), Arc::new(ginfo), Arc::new(inds));
-        ibd.read_hapibd_file(tmp.path().join("flt.ibd.gz"), None)
+        ibd.read_hapibd_file(tmp.path().join("flt.rmpeaks.ibd.gz"), None)
             .unwrap();
         assert!(!ibd.as_slice().is_empty());
         let names: Vec<&str> = removed.lines().collect();
@@ -527,23 +519,59 @@ mod tests {
 
         let ginfo = GenomeInfo::from_toml_file(testdata().join("dir001/genome.toml")).unwrap();
         let gmap = GeneticMap::from_genome_info(&ginfo).unwrap();
-        let ibd = read_back(ginfo, gmap, &tmp.path().join("res/flt.ibd.gz"));
-        // same count as ibdfilter's segs_rmpeaks.tsv.gz
+        // unfiltered and filtered IBDNe input: same counts as ibdfilter's
+        // segs_pruned.tsv.gz and segs_rmpeaks.tsv.gz
+        let orig = read_back(
+            ginfo.clone(),
+            gmap.clone(),
+            &tmp.path().join("res/flt.orig.ibd.gz"),
+        );
+        assert_eq!(orig.as_slice().len(), 547677);
+        let ibd = read_back(ginfo, gmap, &tmp.path().join("res/flt.rmpeaks.ibd.gz"));
         assert_eq!(ibd.as_slice().len(), 504581);
+        for p in ["orig.map", "rmpeaks.map"] {
+            let map = std::fs::read_to_string(tmp.path().join(format!("res/flt.{p}"))).unwrap();
+            assert_eq!(map.lines().count(), 6);
+        }
 
-        // pairs: same as ibdfilter's pairs_pruned.tsv.gz (331568 pairs); totals
-        // never grow after removing peaks
-        let pairs = std::fs::read_to_string(tmp.path().join("res/flt.pairs.tsv")).unwrap();
-        let mut n_orig = 0;
-        for l in pairs.lines().skip(1) {
-            let f: Vec<f64> = l.split('\t').map(|x| x.parse().unwrap()).collect();
-            assert!(f[0] > f[1]);
-            assert!(f[3] <= f[2] + 1e-6 || f[2] == 0.0, "{l}");
-            if f[2] > 0.0 {
-                n_orig += 1;
+        // matrices over the same 1000 samples: orig has ibdfilter's 331568
+        // pairs with >= 2 cM; totals never grow after removing peaks
+        let read_mat = |label: &str| {
+            let mut text = String::new();
+            std::io::Read::read_to_string(
+                &mut rust_htslib::bgzf::Reader::from_path(
+                    tmp.path().join(format!("res/flt.{label}.ibdmat.tsv.gz")),
+                )
+                .unwrap(),
+                &mut text,
+            )
+            .unwrap();
+            let mut lines = text.lines();
+            let header: Vec<String> = lines
+                .next()
+                .unwrap()
+                .split('\t')
+                .map(|x| x.to_owned())
+                .collect();
+            let rows: Vec<Vec<f64>> = lines
+                .map(|l| l.split('\t').skip(1).map(|x| x.parse().unwrap()).collect())
+                .collect();
+            (header, rows)
+        };
+        let (h1, orig) = read_mat("orig");
+        let (h2, rm) = read_mat("rmpeaks");
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 1001);
+        assert_eq!(orig.len(), 1000);
+        let n_pairs = orig.iter().flatten().filter(|x| **x > 0.0).count() / 2;
+        assert_eq!(n_pairs, 331568);
+        for r in 0..1000 {
+            assert_eq!(orig[r][r], 0.0);
+            for c in 0..1000 {
+                assert_eq!(orig[r][c], orig[c][r]);
+                assert!(rm[r][c] <= orig[r][c] + 1e-6 || orig[r][c] == 0.0);
             }
         }
-        assert_eq!(n_orig, 331568);
     }
 
     #[test]
@@ -555,7 +583,7 @@ mod tests {
         let gmap = GeneticMap::from_genome_info(&ginfo).unwrap();
 
         // three peaks inside chromosomes: 3 chromosomes become 6 contigs
-        let map = std::fs::read_to_string(tmp.path().join("flt.map")).unwrap();
+        let map = std::fs::read_to_string(tmp.path().join("flt.rmpeaks.map")).unwrap();
         let mut contigs: Vec<&str> = map.lines().map(|l| l.split(' ').next().unwrap()).collect();
         contigs.dedup();
         assert_eq!(
@@ -590,7 +618,8 @@ mod tests {
         let expected = gmap.get_size_cm().unwrap() as f64 - peaks_cm;
         assert!((tot - expected).abs() < 0.05, "{tot} vs {expected}");
 
-        let n_lines = rust_htslib::bgzf::Reader::from_path(tmp.path().join("flt.ibd.gz"))
+        assert!(!tmp.path().join("flt.orig.ibdmat.tsv.gz").exists());
+        let n_lines = rust_htslib::bgzf::Reader::from_path(tmp.path().join("flt.rmpeaks.ibd.gz"))
             .map(|r| std::io::BufRead::lines(std::io::BufReader::new(r)).count())
             .unwrap();
         assert_eq!(n_lines, 504581);
