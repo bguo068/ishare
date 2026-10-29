@@ -3,93 +3,10 @@ use super::{BcftkError, Result};
 use error_stack::*;
 
 use super::Commands;
-use ahash::AHashSet;
 use ishare::genome::GenomeInfo;
-use ishare::stat::ihs::{ihh_scan, pvalue, standardize_by_allele_count, IhsParams};
-use ishare::vcf::read_vcf_for_genotype_matrix;
-use rust_htslib::bcf::{self, record::GenotypeAllele, Read};
+use ishare::stat::ihs::{ihs_from_vcfs, IhsParams};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-
-/// iHS inputs and outputs of one site
-struct IhsSite {
-    chrom: String,
-    /// 1-based position as in the vcf
-    pos: u32,
-    alt_count: u32,
-    ihh0: f64,
-    ihh1: f64,
-    raw: f64,
-}
-
-/// count genotypes whose two alleles differ and are not phased; iHS needs
-/// haplotypes, so such genotypes make the input unusable
-fn count_unphased_hets(p: &Path) -> Result<usize> {
-    let mut reader = bcf::Reader::from_path(p)
-        .change_context(BcftkError::Input)
-        .attach_with(|| format!("cannot create bcf reader from {}", p.display()))?;
-    let mut record = reader.empty_record();
-    let mut n = 0;
-    while let Some(res) = reader.read(&mut record) {
-        res.change_context(BcftkError::Input)
-            .attach("cannot parse bcf record")?;
-        let gts = record
-            .genotypes()
-            .change_context(BcftkError::Input)
-            .attach("cannot read FMT/GT field")?;
-        for i in 0..reader.header().sample_count() as usize {
-            let gt = gts.get(i);
-            if let [a, b @ GenotypeAllele::Unphased(_)] = gt.as_slice() {
-                if a.index() != b.index() {
-                    n += 1;
-                }
-            }
-        }
-    }
-    Ok(n)
-}
-
-fn read_sites_and_scan(
-    p: &Path,
-    ginfo: &GenomeInfo,
-    params: &IhsParams,
-    out: &mut Vec<IhsSite>,
-) -> Result<()> {
-    let (sites, _inds, gm) = read_vcf_for_genotype_matrix(&AHashSet::new(), ginfo, p, 0.0, None)
-        .change_context(BcftkError::Input)
-        .attach_with(|| format!("cannot read genotypes from {}", p.display()))?;
-    let gw_pos = sites.get_gw_pos_slice();
-    let chrids: Vec<usize> = gw_pos.iter().map(|x| ginfo.to_chr_pos(*x).0).collect();
-
-    // scan each chromosome separately; rows of a chromosome are contiguous
-    let mut start = 0;
-    while start < gw_pos.len() {
-        let chrid = chrids[start];
-        let end = start + chrids[start..].partition_point(|c| *c == chrid);
-        ensure!(
-            !chrids[end..].contains(&chrid),
-            BcftkError::Input.into_report().attach(format!(
-                "records of a chromosome are not contiguous in {}",
-                p.display()
-            ))
-        );
-        let ihh = ihh_scan(&gm, start..end, &gw_pos[start..end], None, params)
-            .change_context(BcftkError::Library)?;
-        for (row, x) in (start..end).zip(ihh.iter()) {
-            let (_, chrname, chrpos) = ginfo.to_chr_pos(gw_pos[row]);
-            out.push(IhsSite {
-                chrom: chrname.to_owned(),
-                pos: chrpos + 1,
-                alt_count: gm.get_row(row).count_ones() as u32,
-                ihh0: x.ihh0,
-                ihh1: x.ihh1,
-                raw: x.score(),
-            });
-        }
-        start = end;
-    }
-    Ok(())
-}
+use std::path::PathBuf;
 
 pub fn main_ihs(args: &Commands) -> Result<()> {
     if let Commands::Ihs {
@@ -114,24 +31,8 @@ pub fn main_ihs(args: &Commands) -> Result<()> {
             gap_scale: Some(*gap_scale),
             max_gap: Some(*max_gap),
         };
-
-        let mut res = vec![];
-        for p in inputs {
-            let n = count_unphased_hets(p)?;
-            ensure!(
-                n == 0,
-                BcftkError::Input.into_report().attach(format!(
-                    "{n} heterozygous genotypes are not phased in {}; iHS needs phased haplotypes",
-                    p.display()
-                ))
-            );
-            read_sites_and_scan(p, &ginfo, &params, &mut res)?;
-        }
-
-        let raw: Vec<f64> = res.iter().map(|x| x.raw).collect();
-        let aac: Vec<u32> = res.iter().map(|x| x.alt_count).collect();
-        let std =
-            standardize_by_allele_count(&raw, &aac, *n_bins).change_context(BcftkError::Library)?;
+        let res =
+            ihs_from_vcfs(inputs, &ginfo, &params, *n_bins).change_context(BcftkError::Library)?;
 
         let outpath = output
             .clone()
@@ -146,23 +47,16 @@ pub fn main_ihs(args: &Commands) -> Result<()> {
             "Chromosome\tPosition\tAltCount\tIhh0\tIhh1\tRawIHS\tStdIHS\tPValue"
         )
         .change_context(BcftkError::Output)?;
-        for (x, z) in res.iter().zip(std.iter()) {
+        for x in res.iter() {
             writeln!(
                 outfile,
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                x.chrom,
-                x.pos,
-                x.alt_count,
-                x.ihh0,
-                x.ihh1,
-                x.raw,
-                z,
-                pvalue(*z)
+                x.chrom, x.pos, x.alt_count, x.ihh0, x.ihh1, x.raw, x.std, x.pvalue
             )
             .change_context(BcftkError::Output)?;
         }
         outfile.flush().change_context(BcftkError::Output)?;
-        let n_std = std.iter().filter(|x| !x.is_nan()).count();
+        let n_std = res.iter().filter(|x| !x.std.is_nan()).count();
         eprintln!(
             "INFO: {n_std} of {} sites have a standardized iHS; wrote to file: {}",
             res.len(),
@@ -215,22 +109,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn test_unphased_het_is_rejected() {
-        let tmp = tempfile::tempdir().unwrap();
-        let vcf = tmp.path().join("x.vcf");
-        std::fs::write(
-            &vcf,
-            "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1500000>\n\
-             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
-             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\n\
-             chr1\t10\t.\tA\tT\t.\tPASS\t.\tGT\t0/0\t0|1\n\
-             chr1\t20\t.\tA\tT\t.\tPASS\t.\tGT\t0/1\t1/1\n",
-        )
-        .unwrap();
-        // homozygous unphased genotypes are fine; only the 0/1 counts
-        assert_eq!(count_unphased_hets(&vcf).unwrap(), 1);
     }
 }

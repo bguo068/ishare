@@ -11,11 +11,16 @@
 //! [GenotypeMatrix] (rows are sites, columns are haplotypes, `true` is the
 //! alternate allele), so there is no missing data.
 use crate::error::{IshareError, Result};
+use crate::genome::GenomeInfo;
 use crate::genotype::common::GenotypeMatrix;
+use crate::vcf::read_vcf_for_genotype_matrix;
+use ahash::AHashSet;
 use error_stack::*;
 use rayon::prelude::*;
+use rust_htslib::bcf::{self, record::GenotypeAllele, Read};
 use statrs::distribution::{ChiSquared, ContinuousCDF};
 use std::ops::Range;
+use std::path::Path;
 
 /// Parameters of `allel.ihs`
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -330,6 +335,120 @@ pub fn pvalue(std_score: f64) -> f64 {
     }
 }
 
+/// iHS of a site from [ihs_from_vcfs]
+#[derive(Debug, Clone, PartialEq)]
+pub struct IhsSite {
+    pub chrom: String,
+    /// 1-based position as in the vcf
+    pub pos: u32,
+    pub alt_count: u32,
+    pub ihh0: f64,
+    pub ihh1: f64,
+    /// unstandardized iHS
+    pub raw: f64,
+    /// standardized iHS (NaN if not computable)
+    pub std: f64,
+    /// [pvalue] of `std`
+    pub pvalue: f64,
+}
+
+/// Number of genotypes whose two alleles differ and are not phased; iHS needs
+/// haplotypes, so such genotypes make the input unusable
+pub fn count_unphased_hets(p: impl AsRef<Path>) -> Result<usize> {
+    let p = p.as_ref();
+    let mut reader = bcf::Reader::from_path(p)
+        .change_context(IshareError::Vcf)
+        .attach_with(|| format!("cannot create bcf reader from {}", p.display()))?;
+    let mut record = reader.empty_record();
+    let nsam = reader.header().sample_count() as usize;
+    let mut n = 0;
+    while let Some(res) = reader.read(&mut record) {
+        res.change_context(IshareError::Vcf)
+            .attach("cannot parse bcf record")?;
+        let gts = record
+            .genotypes()
+            .change_context(IshareError::Vcf)
+            .attach("cannot read FMT/GT field")?;
+        for i in 0..nsam {
+            if let [a, b @ GenotypeAllele::Unphased(_)] = gts.get(i).as_slice() {
+                if a.index() != b.index() {
+                    n += 1;
+                }
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// iHS for all biallelic SNPs of indexed bcf/vcf files with phased genotypes
+/// (e.g. one file per chromosome), read with [read_vcf_for_genotype_matrix]:
+/// each chromosome is scanned with [ihh_scan] on physical distances, and raw
+/// scores of all sites of all files are standardized together with
+/// [standardize_by_allele_count]. Files with unphased heterozygous genotypes
+/// are rejected.
+pub fn ihs_from_vcfs(
+    paths: &[impl AsRef<Path>],
+    ginfo: &GenomeInfo,
+    params: &IhsParams,
+    n_bins: usize,
+) -> Result<Vec<IhsSite>> {
+    let mut res = vec![];
+    for p in paths {
+        let p = p.as_ref();
+        let n = count_unphased_hets(p)?;
+        ensure!(
+            n == 0,
+            IshareError::Vcf.into_report().attach(format!(
+                "{n} heterozygous genotypes are not phased in {}; iHS needs phased haplotypes",
+                p.display()
+            ))
+        );
+        let (sites, _inds, gm) =
+            read_vcf_for_genotype_matrix(&AHashSet::new(), ginfo, p, 0.0, None)
+                .attach_with(|| format!("cannot read genotypes from {}", p.display()))?;
+        let gw_pos = sites.get_gw_pos_slice();
+        let chrids: Vec<usize> = gw_pos.iter().map(|x| ginfo.to_chr_pos(*x).0).collect();
+
+        // scan each chromosome separately; rows of a chromosome are contiguous
+        let mut start = 0;
+        while start < gw_pos.len() {
+            let chrid = chrids[start];
+            let end = start + chrids[start..].partition_point(|c| *c == chrid);
+            ensure!(
+                !chrids[end..].contains(&chrid),
+                IshareError::Vcf.into_report().attach(format!(
+                    "records of a chromosome are not contiguous in {}",
+                    p.display()
+                ))
+            );
+            let ihh = ihh_scan(&gm, start..end, &gw_pos[start..end], None, params)?;
+            for (row, x) in (start..end).zip(ihh.iter()) {
+                let (_, chrname, chrpos) = ginfo.to_chr_pos(gw_pos[row]);
+                res.push(IhsSite {
+                    chrom: chrname.to_owned(),
+                    pos: chrpos + 1,
+                    alt_count: gm.get_row(row).count_ones() as u32,
+                    ihh0: x.ihh0,
+                    ihh1: x.ihh1,
+                    raw: x.score(),
+                    std: f64::NAN,
+                    pvalue: f64::NAN,
+                });
+            }
+            start = end;
+        }
+    }
+
+    let raw: Vec<f64> = res.iter().map(|x| x.raw).collect();
+    let aac: Vec<u32> = res.iter().map(|x| x.alt_count).collect();
+    let std = standardize_by_allele_count(&raw, &aac, n_bins)?;
+    for (x, z) in res.iter_mut().zip(std) {
+        x.std = z;
+        x.pvalue = pvalue(z);
+    }
+    Ok(res)
+}
+
 /// Multiple testing correction of p-values
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum PvalueCorrection {
@@ -475,47 +594,46 @@ mod tests {
     /// compare with scikit-allel outputs in testdata/dir004 (see make_golden.py)
     #[test]
     fn test_ihs_matches_scikit_allel() {
-        use crate::genome::GenomeInfo;
-        use crate::vcf::read_vcf_for_genotype_matrix;
-        use ahash::AHashSet;
         use std::path::PathBuf;
 
         let testdata = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata");
         let ginfo = GenomeInfo::from_toml_file(testdata.join("dir001/genome.toml")).unwrap();
-        let params = IhsParams::default();
-
-        let mut chrom_pos = vec![];
-        let mut aac = vec![];
-        let mut raw = vec![];
-        for i in 1..=3 {
-            let p = testdata.join(format!("dir004/ihs_chr{i}.bcf"));
-            let (sites, _inds, gm) =
-                read_vcf_for_genotype_matrix(&AHashSet::new(), &ginfo, &p, 0.0, None).unwrap();
-            let pos = sites.get_gw_pos_slice();
-            let ihh = ihh_scan(&gm, 0..gm.nrows(), pos, None, &params).unwrap();
-            for (row, (p, x)) in pos.iter().zip(ihh.iter()).enumerate() {
-                let (_, chrname, chrpos) = ginfo.to_chr_pos(*p);
-                chrom_pos.push((chrname.to_owned(), chrpos + 1));
-                aac.push(gm.get_row(row).count_ones() as u32);
-                raw.push(x.score());
-            }
-        }
-        let std = standardize_by_allele_count(&raw, &aac, 50).unwrap();
+        let paths: Vec<PathBuf> = (1..=3)
+            .map(|i| testdata.join(format!("dir004/ihs_chr{i}.bcf")))
+            .collect();
+        let res = ihs_from_vcfs(&paths, &ginfo, &IhsParams::default(), 50).unwrap();
 
         let golden = std::fs::read_to_string(testdata.join("dir004/ihs_allel.tsv")).unwrap();
         let lines: Vec<&str> = golden.lines().skip(1).collect();
-        assert_eq!(lines.len(), raw.len());
-        for (i, line) in lines.iter().enumerate() {
+        assert_eq!(lines.len(), res.len());
+        for (x, line) in res.iter().zip(lines.iter()) {
             let f: Vec<&str> = line.split('\t').collect();
             assert_eq!(
                 (f[0], f[1].parse::<u32>().unwrap()),
-                (chrom_pos[i].0.as_str(), chrom_pos[i].1)
+                (x.chrom.as_str(), x.pos)
             );
-            assert_eq!(f[2].parse::<u32>().unwrap(), aac[i]);
-            assert_close(raw[i], f[3].parse().unwrap(), "raw iHS");
-            assert_close(std[i], f[4].parse().unwrap(), "standardized iHS");
-            assert_close(pvalue(std[i]), f[5].parse().unwrap(), "p-value");
+            assert_eq!(f[2].parse::<u32>().unwrap(), x.alt_count);
+            assert_close(x.raw, f[3].parse().unwrap(), "raw iHS");
+            assert_close(x.std, f[4].parse().unwrap(), "standardized iHS");
+            assert_close(x.pvalue, f[5].parse().unwrap(), "p-value");
         }
+    }
+
+    #[test]
+    fn test_unphased_het_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vcf = tmp.path().join("x.vcf");
+        std::fs::write(
+            &vcf,
+            "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1500000>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\n\
+             chr1\t10\t.\tA\tT\t.\tPASS\t.\tGT\t0/0\t0|1\n\
+             chr1\t20\t.\tA\tT\t.\tPASS\t.\tGT\t0/1\t1/1\n",
+        )
+        .unwrap();
+        // homozygous unphased genotypes are fine; only the 0/1 counts
+        assert_eq!(count_unphased_hets(&vcf).unwrap(), 1);
     }
 
     #[test]
