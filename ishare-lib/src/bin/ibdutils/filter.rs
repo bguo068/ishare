@@ -430,6 +430,65 @@ mod tests {
         );
     }
 
+    /// diploid hap-IBD input: pruning by sample pair, haplotype indices in the
+    /// IBDNe file, and peaks removed by impact alone (--min-hits 0)
+    #[test]
+    fn test_filter_dir001_hapibd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("flt");
+        let args = Commands::Filter {
+            genome_info: testdata().join("dir001/genome.toml"),
+            sample_lst: testdata().join("dir001/sample.list"),
+            fmt: "hapibd".to_owned(),
+            ibd_dir: testdata().join("dir001/ibd_hapibd"),
+            ihs: vec![],
+            ihs_alpha: None,
+            ihs_correction: PvalueCorrection::None,
+            hits: vec![],
+            min_cm: 2.0,
+            relatedness_threshold: 0.5,
+            step_bp: 150,
+            trim: 0.05,
+            n_std: 2.0,
+            min_hits: 0,
+            min_impact: 0.01,
+            split: false,
+            pair_totals: false,
+            pair_min_total_cm: 0.0,
+            hapne_dir: None,
+            hapne_min_contig_cm: 20.0,
+            hapne_pseudo_diploid: false,
+            out_prefix: prefix.clone(),
+        };
+        main_filter(&args).unwrap();
+
+        let removed = std::fs::read_to_string(tmp.path().join("flt.removed_samples.txt")).unwrap();
+        assert_eq!(removed.lines().count(), 4);
+        let removed_peaks = removed_peaks(&tmp.path().join("flt.peaks.tsv"));
+        assert!(!removed_peaks.is_empty());
+
+        let ginfo = GenomeInfo::from_toml_file(testdata().join("dir001/genome.toml")).unwrap();
+        let gmap = GeneticMap::from_genome_info(&ginfo).unwrap();
+        let (inds, _) = Individuals::from_txt_file(testdata().join("dir001/sample.list")).unwrap();
+        let mut ibd = IbdSet::new(Arc::new(gmap), Arc::new(ginfo), Arc::new(inds));
+        ibd.read_hapibd_file(tmp.path().join("flt.ibd.gz"), None)
+            .unwrap();
+        assert!(!ibd.as_slice().is_empty());
+        let names: Vec<&str> = removed.lines().collect();
+        for seg in ibd.iter() {
+            let (i, m, j, n) = seg.haplotype_pair();
+            assert!(m <= 1 && n <= 1, "{seg:?}");
+            let v = ibd.get_inds().v();
+            assert!(
+                !names.contains(&v[i as usize].as_str())
+                    && !names.contains(&v[j as usize].as_str())
+            );
+            for (s, e) in removed_peaks.iter() {
+                assert!((seg.e < *s) || (seg.s > *e));
+            }
+        }
+    }
+
     fn read_back(ginfo: GenomeInfo, gmap: GeneticMap, ibd_path: &Path) -> IbdSet {
         let names: Vec<String> = (0..1000).map(|i| i.to_string()).collect();
         let inds = Individuals::from_str_iter(names.iter().map(|x| x.as_str()));
