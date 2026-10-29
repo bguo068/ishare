@@ -14,6 +14,7 @@ pub fn main_ihs(args: &Commands) -> Result<()> {
         genome_info,
         min_ehh,
         min_maf,
+        drop_maf,
         include_edges,
         gap_scale,
         max_gap,
@@ -31,8 +32,8 @@ pub fn main_ihs(args: &Commands) -> Result<()> {
             gap_scale: Some(*gap_scale),
             max_gap: Some(*max_gap),
         };
-        let res =
-            ihs_from_vcfs(inputs, &ginfo, &params, *n_bins).change_context(BcftkError::Library)?;
+        let res = ihs_from_vcfs(inputs, &ginfo, &params, *drop_maf, *n_bins)
+            .change_context(BcftkError::Library)?;
 
         let outpath = output
             .clone()
@@ -82,6 +83,7 @@ mod tests {
             genome_info: testdata.join("dir001/genome.toml"),
             min_ehh: 0.05,
             min_maf: 0.05,
+            drop_maf: 0.0,
             include_edges: false,
             gap_scale: 20_000,
             max_gap: 200_000,

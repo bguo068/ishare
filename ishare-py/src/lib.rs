@@ -930,7 +930,7 @@ impl RVar {
 /// `GwPos` (genome-wide 0-based), `AltCount`, `Ihh0`, `Ihh1`, `RawIHS`,
 /// `StdIHS`, `PValue`; raw scores of all files are standardized together
 #[pyfunction]
-#[pyo3(signature = (ginfo, vcf_files, min_ehh=0.05, min_maf=0.05, include_edges=false, gap_scale=20000, max_gap=200000, n_bins=50))]
+#[pyo3(signature = (ginfo, vcf_files, min_ehh=0.05, min_maf=0.05, drop_maf=0.0, include_edges=false, gap_scale=20000, max_gap=200000, n_bins=50))]
 #[allow(clippy::too_many_arguments)]
 fn ihs<'py>(
     py: Python<'py>,
@@ -938,6 +938,7 @@ fn ihs<'py>(
     vcf_files: Vec<String>,
     min_ehh: f64,
     min_maf: f64,
+    drop_maf: f64,
     include_edges: bool,
     gap_scale: u32,
     max_gap: u32,
@@ -952,7 +953,7 @@ fn ihs<'py>(
     };
     let g = &ginfo.ginfo;
     let res = py
-        .detach(|| ihs_from_vcfs(&vcf_files, g, &params, n_bins))
+        .detach(|| ihs_from_vcfs(&vcf_files, g, &params, drop_maf, n_bins))
         .map_err(convert_err)?;
     let gw_pos: Vec<u32> = res
         .iter()

@@ -83,6 +83,13 @@ pub enum Commands {
         #[arg(long, default_value_t = 0.05)]
         min_maf: f64,
 
+        /// Drop sites with minor allele frequency below this value before
+        /// scanning, so they are not used to extend haplotypes either (Python
+        /// ibdutils' calc_ihs dropped sites below 0.01). 0 keeps all sites, as
+        /// scikit-allel `ihs`
+        #[arg(long, default_value_t = 0.0)]
+        drop_maf: f64,
+
         /// Report scores whose EHH does not decay below --min-ehh before the
         /// chromosome ends
         #[arg(long, default_value_t = false)]

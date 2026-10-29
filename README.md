@@ -87,7 +87,10 @@ A small set of BCF/VCF utilities (ported from
 - `dropindel`: drop non-SNP alleles and recode FMT/GT and FMT/AD accordingly
 - `ihs`: calculate standardized iHS from phased genotypes, following
   [`scikit-allel`](https://scikit-allel.readthedocs.io/en/stable/stats/selection.html)
-  `ihs` and `standardize_by_allele_count`
+  `ihs` and `standardize_by_allele_count`. `--min-maf` leaves rare sites
+  unscored but still uses them to extend haplotypes, as scikit-allel;
+  `--drop-maf` drops them before scanning, as Python `ibdutils`' `calc_ihs`
+  (`--drop-maf 0.01 --min-maf 0.01`)
 
 - **Command Line Tool:** `bcftk`
 

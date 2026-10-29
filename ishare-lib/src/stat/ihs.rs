@@ -386,10 +386,16 @@ pub fn count_unphased_hets(p: impl AsRef<Path>) -> Result<usize> {
 /// scores of all sites of all files are standardized together with
 /// [standardize_by_allele_count]. Files with unphased heterozygous genotypes
 /// are rejected.
+///
+/// Sites with minor allele frequency below `drop_maf` are dropped when
+/// reading, so unlike sites below `params.min_maf` they are not used to
+/// extend haplotypes either (Python ibdutils' `calc_ihs` dropped sites below
+/// 0.01 before calling `allel.ihs`); 0 keeps all sites.
 pub fn ihs_from_vcfs(
     paths: &[impl AsRef<Path>],
     ginfo: &GenomeInfo,
     params: &IhsParams,
+    drop_maf: f64,
     n_bins: usize,
 ) -> Result<Vec<IhsSite>> {
     let mut res = vec![];
@@ -404,7 +410,7 @@ pub fn ihs_from_vcfs(
             ))
         );
         let (sites, _inds, gm) =
-            read_vcf_for_genotype_matrix(&AHashSet::new(), ginfo, p, 0.0, None)
+            read_vcf_for_genotype_matrix(&AHashSet::new(), ginfo, p, drop_maf, None)
                 .attach_with(|| format!("cannot read genotypes from {}", p.display()))?;
         let gw_pos = sites.get_gw_pos_slice();
         let chrids: Vec<usize> = gw_pos.iter().map(|x| ginfo.to_chr_pos(*x).0).collect();
@@ -601,7 +607,7 @@ mod tests {
         let paths: Vec<PathBuf> = (1..=3)
             .map(|i| testdata.join(format!("dir004/ihs_chr{i}.bcf")))
             .collect();
-        let res = ihs_from_vcfs(&paths, &ginfo, &IhsParams::default(), 50).unwrap();
+        let res = ihs_from_vcfs(&paths, &ginfo, &IhsParams::default(), 0.0, 50).unwrap();
 
         let golden = std::fs::read_to_string(testdata.join("dir004/ihs_allel.tsv")).unwrap();
         let lines: Vec<&str> = golden.lines().skip(1).collect();
@@ -617,6 +623,32 @@ mod tests {
             assert_close(x.std, f[4].parse().unwrap(), "standardized iHS");
             assert_close(x.pvalue, f[5].parse().unwrap(), "p-value");
         }
+    }
+
+    #[test]
+    fn test_ihs_drop_maf() {
+        use std::path::PathBuf;
+
+        let testdata = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata");
+        let ginfo = GenomeInfo::from_toml_file(testdata.join("dir001/genome.toml")).unwrap();
+        let paths: Vec<PathBuf> = (1..=3)
+            .map(|i| testdata.join(format!("dir004/ihs_chr{i}.bcf")))
+            .collect();
+        let params = IhsParams::default();
+        let all = ihs_from_vcfs(&paths, &ginfo, &params, 0.0, 50).unwrap();
+        let kept = ihs_from_vcfs(&paths, &ginfo, &params, 0.1, 50).unwrap();
+        // dir004 has 500 samples, so 1000 haplotypes
+        let common = |x: &IhsSite| x.alt_count >= 100 && x.alt_count <= 900;
+        let expected: Vec<(&str, u32)> = all
+            .iter()
+            .filter(|x| common(x))
+            .map(|x| (x.chrom.as_str(), x.pos))
+            .collect();
+        assert!(!expected.is_empty() && expected.len() < all.len());
+        let got: Vec<(&str, u32)> = kept.iter().map(|x| (x.chrom.as_str(), x.pos)).collect();
+        assert_eq!(got, expected);
+        // without the rare sites, haplotypes extend differently
+        assert!(kept.iter().any(|x| x.std.is_finite()));
     }
 
     #[test]

@@ -249,6 +249,7 @@ def ihs(
     vcf_files: List[str],
     min_ehh: float = 0.05,
     min_maf: float = 0.05,
+    drop_maf: float = 0.0,
     include_edges: bool = False,
     gap_scale: int = 20000,
     max_gap: int = 200000,
@@ -259,7 +260,10 @@ def ihs(
     genotypes, following scikit-allel `ihs` (physical distance) and
     `standardize_by_allele_count` over all sites of all files. Keys:
     `Chromosome`, `Position` (1-based), `GwPos` (genome-wide 0-based),
-    `AltCount`, `Ihh0`, `Ihh1`, `RawIHS`, `StdIHS`, `PValue`.
+    `AltCount`, `Ihh0`, `Ihh1`, `RawIHS`, `StdIHS`, `PValue`. Sites with minor
+    allele frequency below `min_maf` get no score but still extend haplotypes;
+    sites below `drop_maf` are dropped before scanning (Python ibdutils'
+    `calc_ihs` used 0.01).
     """
     ...
 
