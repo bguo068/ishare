@@ -39,3 +39,7 @@ testdata2
 tmp*
 .helix/config.toml
 .DS_Store
+
+# gtencode design note (local only)
+ishare-lib/src/bin/gtencode/why_concat_recs_across_chrs.typ
+ishare-lib/src/bin/gtencode/why_concat_recs_across_chrs.pdf
