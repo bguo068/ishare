@@ -16,6 +16,11 @@ use rust_htslib::bcf::{record::GenotypeAllele, IndexedReader, Read, Reader};
 use crate::error::{IshareError, Result};
 use error_stack::{bail, ensure, IntoReport, ResultExt};
 
+/// How many distinct alleles one site can carry in the rare-variant encoding.
+/// Each observed allele gets a u8 numbered from 1, and u8::MAX marks an allele
+/// nobody carries, which leaves 254.
+const MAX_ALLELES_PER_SITE: usize = (u8::MAX - 1) as usize;
+
 pub fn read_vcf(
     target_samples: &AHashSet<String>,
     gconfig: &GenomeInfo,
@@ -42,6 +47,7 @@ pub fn read_vcf(
     // Output:
     let mut records = Vec::new();
     let mut sites: Sites = Sites::new();
+    let mut n_sites_skipped = 0usize;
     // Individuals
     let it = header
         .samples()
@@ -129,7 +135,9 @@ pub fn read_vcf(
                     &mut allele_counts,
                     &mut allele_is_rare,
                 );
-                output_rare_allele_records(buffers, &gt, pos_last, ac_thres)?;
+                if !output_rare_allele_records(buffers, &gt, pos_last, ac_thres)? {
+                    n_sites_skipped += 1;
+                }
             }
 
             ab.clear();
@@ -224,7 +232,16 @@ pub fn read_vcf(
             &mut allele_counts,
             &mut allele_is_rare,
         );
-        output_rare_allele_records(buffers, &gt, pos_last, ac_thres)?;
+        if !output_rare_allele_records(buffers, &gt, pos_last, ac_thres)? {
+            n_sites_skipped += 1;
+        }
+    }
+
+    if n_sites_skipped > 0 {
+        log::warn!(
+            "skipped {n_sites_skipped} site(s) carrying more than \
+             {MAX_ALLELES_PER_SITE} observed alleles"
+        );
     }
 
     let gtrec = GenotypeRecords::new(
@@ -433,7 +450,7 @@ fn output_rare_allele_records(
     gt: &[u8],
     pos: u32,
     ac_thres: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let (sites, records, ab, allele_counts, allele_is_rare) = buffers;
     // Get allele counts
     // init
@@ -450,6 +467,14 @@ fn output_rare_allele_records(
         allele_counts[*a as usize] += 1;
     }
 
+    // The encoding is one u8 per observed allele, numbered from 1, with u8::MAX
+    // reserved to mark an allele nobody carries: 254 observed alleles fit. A
+    // site above that is dropped and reported, rather than killing the run.
+    let n_observed = allele_counts.iter().filter(|ac| **ac > 0).count();
+    if n_observed > MAX_ALLELES_PER_SITE {
+        return Ok(false);
+    }
+
     // encode the REF and all ALT alleles with non-zero allele counts
     let mut new_encode = 1u8;
     for (i, ac) in allele_counts.iter().enumerate() {
@@ -458,12 +483,6 @@ fn output_rare_allele_records(
         } else {
             allele_is_rare.push(false);
         }
-        ensure!(
-            i < u8::MAX as usize - 1,
-            IshareError::RuntimeCheck
-                .into_report()
-                .attach("allele id out of range")
-        );
         // for ALT allele with allele count > 0
         if *ac > 0 {
             ab.set_enc(i as u8, new_encode);
@@ -477,7 +496,7 @@ fn output_rare_allele_records(
 
     if new_encode == 1 {
         // no rare variant in this site, skip adding the variants and sites
-        return Ok(());
+        return Ok(true);
     }
 
     // Remap allelic encodings and generate rare variants records:
@@ -495,7 +514,7 @@ fn output_rare_allele_records(
 
     // add sites info
     sites.add_site(pos, ab).change_context(IshareError::Vcf)?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn read_pos_from_text_file(file_path: &str, ginfo: &GenomeInfo) -> Result<Vec<u32>> {
