@@ -267,7 +267,10 @@ fn get_low_snp_regions(
     let counts = {
         let mut counts = vec![0usize; boundaries.len() - 1];
         for p in positions.iter() {
-            let idx = boundaries.partition_point(|x| x <= p) - 1;
+            // a position sitting exactly on the last boundary, which the final
+            // IBD segment of the last chromosome does, would index one past
+            // the end
+            let idx = (boundaries.partition_point(|x| x <= p) - 1).min(counts.len() - 1);
             counts[idx] += 1;
         }
         counts
