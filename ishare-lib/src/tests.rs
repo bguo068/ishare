@@ -48,3 +48,60 @@ fn compare_table_matrix_enc() {
         assert!(gm2.has_allele(pos, gid, allele, &sit2));
     }
 }
+
+/// Twenty diploid samples at three sites. A missing call must produce no
+/// record and count toward no allele, whether the rare allele is ALT (site
+/// 100) or REF (site 200), and across the lines of a split site (300).
+#[test]
+fn missing_calls_are_not_encoded() {
+    use rust_htslib::bcf::{self, record::GenotypeAllele as G, Format, Header, Writer};
+
+    let ginfo = GenomeInfo::from_toml_file("../testdata/dir001/genome.toml").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.bcf");
+    let nsam = 20;
+    {
+        let mut header = Header::new();
+        header.push_record(b"##contig=<ID=chr1,length=1500000>");
+        header.push_record(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">");
+        for i in 0..nsam {
+            header.push_sample(format!("s{i}").as_bytes());
+        }
+        let mut writer = Writer::from_path(&path, &header, false, Format::Bcf).unwrap();
+        // (position, alleles, called allele of samples 0 and 1, of the rest)
+        let hom = |a: i32| [G::Phased(a), G::Phased(a)];
+        let miss = [G::UnphasedMissing, G::PhasedMissing];
+        let lines: [(i64, [&[u8]; 2], [[G; 2]; 3]); 4] = [
+            (100, [b"A", b"C"], [hom(1), miss, hom(0)]),
+            (200, [b"A", b"C"], [hom(0), miss, hom(1)]),
+            (300, [b"A", b"C"], [hom(1), miss, hom(0)]),
+            (300, [b"A", b"G"], [hom(0), miss, hom(0)]),
+        ];
+        for (pos, alleles, [first, second, rest]) in lines {
+            let mut record = writer.empty_record();
+            record.set_rid(Some(0));
+            record.set_pos(pos - 1);
+            record.set_alleles(&alleles).unwrap();
+            let mut gts = Vec::new();
+            gts.extend(first);
+            gts.extend(second);
+            for _ in 2..nsam {
+                gts.extend(rest);
+            }
+            record.push_genotypes(&gts).unwrap();
+            writer.write(&record).unwrap();
+        }
+    }
+    bcf::index::build(&path, None, 1, bcf::index::Type::Csi(14)).unwrap();
+
+    // rare: allele count below floor(20 * 0.1 * 2) = 4
+    let (_sit, _ind, rec) = read_vcf(&AHashSet::new(), &ginfo, &path, 0.1, None).unwrap();
+    let mut got: Vec<(u32, u32)> = rec
+        .records()
+        .iter()
+        .map(|r| (r.get_position(), r.get_genome()))
+        .collect();
+    got.sort();
+    // only sample 0 (genomes 0 and 1) carries a rare allele at each site
+    assert_eq!(got, vec![(99, 0), (99, 1), (199, 0), (199, 1), (299, 0), (299, 1)]);
+}

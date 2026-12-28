@@ -20,6 +20,10 @@ use error_stack::{bail, ensure, IntoReport, ResultExt};
 /// Each observed allele gets a u8 numbered from 1, and u8::MAX marks an allele
 /// nobody carries, which leaves 254.
 const MAX_ALLELES_PER_SITE: usize = (u8::MAX - 1) as usize;
+/// A missing call carries no allele: it is never written to the table and
+/// counts toward no allele, the reference included (the reference allele can
+/// itself be the rare one).
+const MISSING_ALLELE: u8 = u8::MAX;
 
 pub fn read_vcf(
     target_samples: &AHashSet<String>,
@@ -188,12 +192,10 @@ pub fn read_vcf(
                 }
                 // interger to genotype
                 let mut i = match (y as i32).into() {
-                    GenotypeAllele::Unphased(i) => Ok(i as u8),
-                    GenotypeAllele::Phased(i) => Ok(i as u8),
-                    _ => Err(IshareError::Vcf
-                        .into_report()
-                        .attach("Unexpected missing genotype")),
-                }?;
+                    GenotypeAllele::Unphased(i) => i as u8,
+                    GenotypeAllele::Phased(i) => i as u8,
+                    _ => return Ok(MISSING_ALLELE),
+                };
                 if i != 0 {
                     // rebase
                     i += start_allele;
@@ -211,7 +213,13 @@ pub fn read_vcf(
             // update genotype
             for (a, b) in gt.iter_mut().zip(gt_iter) {
                 let b = b?;
-                if b != 0 {
+                if b == MISSING_ALLELE {
+                    // a later line of a split site cannot unset an allele
+                    // called on an earlier line
+                    if *a == 0 {
+                        *a = b;
+                    }
+                } else if b != 0 {
                     *a = b;
                 }
             }
@@ -461,6 +469,9 @@ fn output_rare_allele_records(
     }
     // count
     for a in gt.iter() {
+        if *a == MISSING_ALLELE {
+            continue;
+        }
         if *a as usize >= ab.len() {
             println!("{ab:?}");
         }
@@ -502,7 +513,7 @@ fn output_rare_allele_records(
     // Remap allelic encodings and generate rare variants records:
     for (i, old_enc) in gt.iter().enumerate() {
         // skip encoding common variants for genotype records
-        if !allele_is_rare[*old_enc as usize] {
+        if *old_enc == MISSING_ALLELE || !allele_is_rare[*old_enc as usize] {
             continue;
         }
         // encode rare variants
