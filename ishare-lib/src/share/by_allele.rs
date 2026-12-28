@@ -41,20 +41,16 @@ impl SharingPairs {
     }
     /// Keep the pairs for which `keep(shared, union, jaccard)` holds.
     pub fn retain(&mut self, keep: impl Fn(f64, f64, f64) -> bool) {
-        let kept: Vec<bool> = (0..self.len())
-            .map(|k| {
+        let kept: Vec<usize> = (0..self.len())
+            .filter(|&k| {
                 let shared = self.shared[k] as f64;
                 keep(shared, shared / self.jaccard[k], self.jaccard[k])
             })
             .collect();
-        let mut it = kept.iter();
-        self.id1.retain(|_| *it.next().unwrap());
-        let mut it = kept.iter();
-        self.id2.retain(|_| *it.next().unwrap());
-        let mut it = kept.iter();
-        self.shared.retain(|_| *it.next().unwrap());
-        let mut it = kept.iter();
-        self.jaccard.retain(|_| *it.next().unwrap());
+        self.id1 = kept.iter().map(|&k| self.id1[k]).collect();
+        self.id2 = kept.iter().map(|&k| self.id2[k]).collect();
+        self.shared = kept.iter().map(|&k| self.shared[k]).collect();
+        self.jaccard = kept.iter().map(|&k| self.jaccard[k]).collect();
     }
 }
 
