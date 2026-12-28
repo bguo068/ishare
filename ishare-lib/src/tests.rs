@@ -105,3 +105,59 @@ fn missing_calls_are_not_encoded() {
     // only sample 0 (genomes 0 and 1) carries a rare allele at each site
     assert_eq!(got, vec![(99, 0), (99, 1), (199, 0), (199, 1), (299, 0), (299, 1)]);
 }
+
+/// Counting sharing allele by allele must give, for every pair, exactly what
+/// the pair-by-pair iterators give.
+#[test]
+fn by_allele_sharing_matches_pair_by_pair() {
+    use crate::share::by_allele::jaccard_by_allele;
+    use std::collections::HashMap;
+
+    let ginfo = GenomeInfo::from_toml_file("../testdata/dir001/genome.toml").unwrap();
+    let vcf_path = "../testdata/dir001/bcf/sel_chr1.bcf";
+    let (_sit, ind, mut rec) = read_vcf(&AHashSet::new(), &ginfo, vcf_path, 0.05, None).unwrap();
+    let n_ind = ind.v().len() as u32;
+
+    for by_individual in [true, false] {
+        rec.sort_by_position_allele_genome().unwrap();
+        let fast = jaccard_by_allele(&rec, by_individual).unwrap();
+        assert!(!fast.is_empty());
+        let fast: HashMap<(u32, u32), (u32, f64)> = (0..fast.len())
+            .map(|k| ((fast.id1[k], fast.id2[k]), (fast.shared[k], fast.jaccard[k])))
+            .collect();
+
+        let n = if by_individual {
+            rec.sort_by_individual_position_allele().unwrap();
+            n_ind
+        } else {
+            rec.sort_by_genome_position_allele().unwrap();
+            2 * n_ind
+        };
+        let mut n_sharing = 0;
+        for id1 in 0..n.min(120) {
+            for id2 in 0..id1 {
+                let (mut shared, mut union) = (0, 0);
+                let mut add = |n1: usize, n2: usize| {
+                    shared += n1.min(n2);
+                    union += n1.max(n2);
+                };
+                if by_individual {
+                    rec.iter_individual_pair_pos_allele_count(id1, id2)
+                        .for_each(|(_, n1, n2)| add(n1, n2));
+                } else {
+                    rec.iter_genome_pair_pos_allele_count(id1, id2)
+                        .for_each(|(_, n1, n2)| add(n1, n2));
+                }
+                match fast.get(&(id1, id2)) {
+                    Some(&(s, j)) => {
+                        n_sharing += 1;
+                        assert_eq!(s as usize, shared);
+                        assert!((j - shared as f64 / union as f64).abs() < 1e-12);
+                    }
+                    None => assert_eq!(shared, 0),
+                }
+            }
+        }
+        assert!(n_sharing > 0);
+    }
+}

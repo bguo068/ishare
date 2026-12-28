@@ -58,6 +58,7 @@ pub fn main_rvshare(args: &Commands) -> Result<()> {
         from_processed_records,
         to_processed_records,
         target_group_pairs,
+        by_allele,
     } = args
     {
         let min_jaccard = min_sharing.unwrap_or(-1.0f64);
@@ -237,6 +238,10 @@ pub fn main_rvshare(args: &Commands) -> Result<()> {
             }
         }
 
+        if *by_allele {
+            return share_by_allele(records, &cli, &mut aggfile, output);
+        }
+
         // process id pairs in each group pair
         let mut id_pairs = vec![];
         for (grp1, grp2) in target_group_pairs.iter() {
@@ -286,6 +291,80 @@ pub fn main_rvshare(args: &Commands) -> Result<()> {
                 cli.level,
                 output,
             )?;
+        }
+    }
+    Ok(())
+}
+
+/// Sharing of all pairs of the target ids, counted allele by allele.
+fn share_by_allele(
+    mut records: GenotypeRecords,
+    cli: &CliParameters,
+    aggfile: &mut std::fs::File,
+    output: &Option<PathBuf>,
+) -> Result<()> {
+    use ishare::share::by_allele::jaccard_by_allele;
+    use std::io::Write;
+
+    ensure!(
+        matches!(cli.metric, SharingMetric::Jaccard),
+        GtencodeError::Input
+            .into_report()
+            .attach("--by-allele supports the jaccard metric only")
+    );
+    let by_individual = matches!(cli.level, Level::IndividualLevel);
+    let mut ids: Vec<u32> = records
+        .records()
+        .iter()
+        .map(|r| if by_individual { r.get_individual() } else { r.get_genome() })
+        .collect();
+    ids.par_sort_unstable();
+    ids.dedup();
+    // ids without any rare allele are absent from the records; they share nothing
+    let n_carriers = ids.len();
+
+    info!("sort records by position, allele and genome");
+    records
+        .sort_by_position_allele_genome()
+        .change_context(GtencodeError::Library)
+        .attach("fail to sort genotype records by position/allele/genome")?;
+    info!("count sharing allele by allele");
+    let mut pairs = jaccard_by_allele(&records, by_individual)
+        .change_context(GtencodeError::Library)
+        .attach("fail to count sharing by allele")?;
+    pairs.retain(|shared, total, sharing| {
+        shared >= cli.min_numerator && total >= cli.min_denominator && sharing >= cli.min_sharing
+    });
+    let sum: f64 = pairs.jaccard.iter().sum();
+    info!(
+        "{} pairs share a rare allele, among {n_carriers} ids that carry one",
+        pairs.len()
+    );
+    // number of sharing pairs and the sum of their sharing; the mean over all
+    // pairs is the sum divided by the number of pairs of the ids analysed
+    writeln!(aggfile, "by_allele\t{}\t{sum}", pairs.len())
+        .change_context(GtencodeError::Output)
+        .attach("fail to write aggregate into file")?;
+
+    if cli.aggregate_only {
+        return Ok(());
+    }
+    match output {
+        Some(output) => {
+            let p = output.with_extension("pairs");
+            pairs
+                .into_parquet(&p)
+                .change_context(GtencodeError::Output)
+                .attach("fail to write the table of sharing pairs")?;
+            info!("wrote {p:?}");
+        }
+        None => {
+            for k in 0..pairs.len() {
+                println!(
+                    "id1={}, id2={}, shared={}, sharing: {:.6}",
+                    pairs.id1[k], pairs.id2[k], pairs.shared[k], pairs.jaccard[k]
+                );
+            }
         }
     }
     Ok(())

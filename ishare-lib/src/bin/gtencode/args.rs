@@ -176,6 +176,16 @@ pub enum Commands {
         /// If two group names are the same, it will calculate within-group sharing.
         #[arg(long)]
         target_group_pairs: Option<PathBuf>,
+
+        /// optional flag. if set, count sharing allele by allele instead of
+        /// pair by pair: only pairs that share at least one rare allele are
+        /// visited, which is much faster when all pairs of a large sample
+        /// are wanted. Jaccard metric only. The ids selected by --id or
+        /// --groups are treated as one set, and the result is a table of the
+        /// sharing pairs written to '<output>.pairs' (parquet columns id1,
+        /// id2, shared, sharing); every pair not listed has a sharing of 0.
+        #[arg(long)]
+        by_allele: bool,
     },
     /// Run binary trait SKAT-O test
     /// see details in Lee et al 2012 AJHG: https://www.cell.com/ajhg/fulltext/S0002-9297(12)00316-3
