@@ -14,6 +14,7 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Float64Array, RecordBatch, UInt32Array};
 use error_stack::ResultExt;
 use parquet::arrow::arrow_writer::ArrowWriter;
+use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use rayon::prelude::*;
 
@@ -130,9 +131,11 @@ impl IntoParquet for SharingPairs {
         ])
         .change_context(IshareError::Matrix)?;
         let file = BufWriter::new(File::create(p).change_context(IshareError::Matrix)?);
-        let mut writer =
-            ArrowWriter::try_new(file, batch.schema(), Some(WriterProperties::builder().build()))
-                .change_context(IshareError::Matrix)?;
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .build();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))
+            .change_context(IshareError::Matrix)?;
         writer.write(&batch).change_context(IshareError::Matrix)?;
         writer.close().change_context(IshareError::Matrix)?;
         Ok(())
