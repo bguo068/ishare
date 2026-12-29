@@ -292,8 +292,12 @@ pub enum SharingType {
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 pub enum SharingMetric {
+    /// dot product of the two allele count vectors over the product of their norms
     Cosine,
+    /// copies of rare alleles that both carry over the copies that either carries
     Jaccard,
+    /// genetic relationship as in GCTA and PLINK, over the alleles of the table
+    /// and with allele frequencies from the whole file
     GRM,
 }
 

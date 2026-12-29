@@ -103,6 +103,9 @@ pub fn main_rvshare(args: &Commands) -> Result<()> {
                 let mut records_for_freq =
                     GenotypeRecords::from_parquet_file(rec[0].with_extension("rec2"))
                         .change_context(GtencodeError::Input)?;
+                if *alt_only {
+                    drop_reference_allele(&mut records_for_freq);
+                }
                 info!("build allele frequency map");
                 crate::utils::calc_allele_frequency(&mut records_for_freq, inds.v().len() * 2)
                     .change_context(GtencodeError::Input)?
@@ -251,6 +254,8 @@ pub fn main_rvshare(args: &Commands) -> Result<()> {
             return share_by_allele(records, &cli, &mut aggfile, output);
         }
 
+        let grm_sites = GrmSites::new(freq_map, cli.level);
+
         // process id pairs in each group pair
         let mut id_pairs = vec![];
         for (grp1, grp2) in target_group_pairs.iter() {
@@ -288,7 +293,7 @@ pub fn main_rvshare(args: &Commands) -> Result<()> {
             );
 
             // process group pairs
-            let res = process_group_pair(&records, id_pairs.as_slice(), &cli, &freq_map)?;
+            let res = process_group_pair(&records, id_pairs.as_slice(), &cli, &grm_sites)?;
 
             // write result for a group pair
             write_results_for_a_group_pair(
@@ -379,11 +384,78 @@ fn share_by_allele(
     Ok(())
 }
 
+/// The count of an allele in each member of a pair, for every allele that
+/// either member carries.
+type AlleleCounts = ((u32, u8), usize, usize);
+
+/// Jaccard index of a pair: (shared copies, total copies).
+fn jaccard_counts(counts: impl Iterator<Item = AlleleCounts>) -> (f64, f64) {
+    counts.fold((0.0, 0.0), |(shared, total), (_, n1, n2)| {
+        (shared + n1.min(n2) as f64, total + n1.max(n2) as f64)
+    })
+}
+
+/// Cosine similarity of a pair: (dot product, product of the two norms).
+fn cosine_parts(counts: impl Iterator<Item = AlleleCounts>) -> (f64, f64) {
+    let (dot, sq1, sq2) = counts.fold((0.0, 0.0, 0.0), |(dot, sq1, sq2), (_, n1, n2)| {
+        let (n1, n2) = (n1 as f64, n2 as f64);
+        (dot + n1 * n2, sq1 + n1 * n1, sq2 + n2 * n2)
+    });
+    (dot, (sq1 * sq2).sqrt())
+}
+
+/// The genetic relationship matrix of GCTA and PLINK over the alleles of
+/// the table: the mean over sites of (x1 - c p)(x2 - c p) / (c p (1 - p)),
+/// where x is the count of the allele in a member of the pair, p its
+/// frequency in the whole file and c the copies a member can carry.
+///
+/// A pair's records only cover the alleles that one of the two carries. At
+/// every other site the term is c p / (1 - p), so the sum of that term over
+/// all sites is kept and corrected at the sites a pair does carry.
+struct GrmSites {
+    freq: AHashMap<(u32, u8), f64>,
+    ploidy: f64,
+    n_sites: f64,
+    noncarrier_sum: f64,
+}
+
+impl GrmSites {
+    fn new(mut freq: AHashMap<(u32, u8), f64>, level: Level) -> Self {
+        // a fixed allele has no variance and no term
+        freq.retain(|_, p| *p > 0.0 && *p < 1.0);
+        let ploidy = match level {
+            Level::IndividualLevel => 2.0,
+            Level::HaplotypeLevel => 1.0,
+        };
+        let noncarrier_sum = freq.values().map(|p| ploidy * p / (1.0 - p)).sum();
+        let n_sites = freq.len() as f64;
+        Self {
+            freq,
+            ploidy,
+            n_sites,
+            noncarrier_sum,
+        }
+    }
+
+    fn relationship(&self, counts: impl Iterator<Item = AlleleCounts>) -> f64 {
+        let c = self.ploidy;
+        let carried: f64 = counts
+            .filter_map(|(pos_allele, n1, n2)| {
+                let p = *self.freq.get(&pos_allele)?;
+                let (n1, n2) = (n1 as f64, n2 as f64);
+                // the term of the site less its non-carrier term
+                Some((n1 * n2 - c * p * (n1 + n2)) / (c * p * (1.0 - p)))
+            })
+            .sum();
+        (self.noncarrier_sum + carried) / self.n_sites
+    }
+}
+
 fn process_group_pair(
     records: &GenotypeRecords,
     pairs: &[(u32, u32)],
     cli: &CliParameters,
-    freq_map: &AHashMap<(u32, u8), f64>,
+    grm_sites: &GrmSites,
 ) -> Result<Vec<ChunkResult>> {
     // run in parallel and collect row results
     let res: Vec<_> = pairs
@@ -394,82 +466,36 @@ fn process_group_pair(
             let mut running_sum = 0.0f64;
 
             for &(id1, id2) in chunk {
-                let mut denominator1 = 0.0f64;
-                let mut denominator2 = 0.0f64;
-                let mut numerator: f64 = 0.0f64;
-
-                match cli.metric {
-                    SharingMetric::Jaccard => match cli.level {
-                        Level::IndividualLevel => {
-                            for (_, n1, n2) in
-                                records.iter_individual_pair_pos_allele_count(id1, id2)
-                            {
-                                numerator += n1.min(n2) as f64;
-                                denominator1 += n1.max(n2) as f64;
-                            }
+                let counts = match cli.level {
+                    Level::IndividualLevel => itertools::Either::Left(
+                        records.iter_individual_pair_pos_allele_count(id1, id2),
+                    ),
+                    Level::HaplotypeLevel => itertools::Either::Right(
+                        records.iter_genome_pair_pos_allele_count(id1, id2),
+                    ),
+                };
+                let sharing = match cli.metric {
+                    SharingMetric::Jaccard => {
+                        let (shared, total) = jaccard_counts(counts);
+                        if total < cli.min_denominator || shared < cli.min_numerator {
+                            continue;
                         }
-                        Level::HaplotypeLevel => {
-                            for (_, n1, n2) in records.iter_genome_pair_pos_allele_count(id1, id2) {
-                                numerator += n1.min(n2) as f64;
-                                denominator1 += n1.max(n2) as f64;
-                            }
-                        }
-                    },
-                    SharingMetric::Cosine => {
-                        match cli.level {
-                            Level::IndividualLevel => {
-                                for (_, n1, n2) in
-                                    records.iter_individual_pair_pos_allele_count(id1, id2)
-                                {
-                                    numerator += n1 as f64 * n2 as f64;
-                                    denominator1 += n1 as f64 * n1 as f64;
-                                    denominator2 += n1 as f64 * n1 as f64;
-                                }
-                            }
-                            Level::HaplotypeLevel => {
-                                for (_, n1, n2) in
-                                    records.iter_genome_pair_pos_allele_count(id1, id2)
-                                {
-                                    numerator += n1 as f64 * n2 as f64;
-                                    denominator1 += n1 as f64 * n1 as f64;
-                                    denominator2 += n1 as f64 * n1 as f64;
-                                }
-                            }
-                        }
-                        denominator2 = denominator2.sqrt();
-                        denominator1 = denominator1.sqrt();
+                        shared / total
                     }
-                    SharingMetric::GRM => match cli.level {
-                        Level::IndividualLevel => {
-                            for (pos_allele, n1, n2) in
-                                records.iter_individual_pair_pos_allele_count(id1, id2)
-                            {
-                                let freq = freq_map[&pos_allele];
-                                numerator += (n1 as f64 - 2.0 * freq) * (n2 as f64 - 2.0 * freq);
-                                denominator1 += 2.0 * freq * (1.0 - freq);
-                            }
+                    SharingMetric::Cosine => {
+                        let (dot, norms) = cosine_parts(counts);
+                        if norms < cli.min_denominator || dot < cli.min_numerator {
+                            continue;
                         }
-                        Level::HaplotypeLevel => {
-                            for (pos_allele, n1, n2) in
-                                records.iter_genome_pair_pos_allele_count(id1, id2)
-                            {
-                                let freq = freq_map[&pos_allele];
-                                numerator += (n1 as f64 - 2.0 * freq) * (n2 as f64 - 2.0 * freq);
-                                denominator1 += 2.0 * freq * (1.0 - freq);
-                            }
-                        }
-                    },
-                }
-
-                let denominator = denominator1 + denominator2;
-                let sharing = numerator / denominator;
-                let out = (id1, id2, sharing);
-                if (denominator1 < cli.min_denominator)
-                    || (numerator < cli.min_numerator)
-                    || (sharing < cli.min_sharing)
-                {
+                        dot / norms
+                    }
+                    // a relationship can be negative, so only --min-sharing applies
+                    SharingMetric::GRM => grm_sites.relationship(counts),
+                };
+                if sharing < cli.min_sharing {
                     continue;
                 }
+                let out = (id1, id2, sharing);
 
                 npairs += 1;
                 running_sum += sharing;
@@ -615,4 +641,84 @@ fn prep_target_group_pairs(
     target_group_pair.sort();
 
     Ok(target_group_pair)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::calc_allele_frequency;
+    use ishare::genotype::rare::{GenotypeRecord, GenotypeRecordSortStatus};
+
+    const N_GENOMES: usize = 8;
+    // (position, genome): individual 0 is homozygous at 10 and shares 20 with
+    // individual 1; individual 3 alone carries 30
+    const CARRIERS: [(u32, u32); 5] = [(10, 0), (10, 1), (20, 0), (20, 2), (30, 6)];
+
+    fn records() -> GenotypeRecords {
+        let recs = CARRIERS
+            .iter()
+            .map(|&(position, genome)| {
+                let mut rec = GenotypeRecord::new(0);
+                rec.set(position, genome, 2);
+                rec
+            })
+            .collect();
+        GenotypeRecords::new(recs, GenotypeRecordSortStatus::Unsorted)
+    }
+
+    /// The GRM written out over every site, carried or not.
+    fn dense_relationship(id1: u32, id2: u32, ploidy: u32) -> f64 {
+        let count = |position: u32, id: u32| {
+            CARRIERS
+                .iter()
+                .filter(|&&(pos, genome)| pos == position && genome / ploidy == id)
+                .count() as f64
+        };
+        let c = ploidy as f64;
+        let terms = [10, 20, 30].map(|position| {
+            let carriers = CARRIERS.iter().filter(|c| c.0 == position).count();
+            let p = carriers as f64 / N_GENOMES as f64;
+            (count(position, id1) - c * p) * (count(position, id2) - c * p) / (c * p * (1.0 - p))
+        });
+        terms.iter().sum::<f64>() / terms.len() as f64
+    }
+
+    #[test]
+    fn grm_of_individuals_equals_the_sum_over_all_sites() {
+        let mut recs = records();
+        let freq = calc_allele_frequency(&mut recs, N_GENOMES).unwrap();
+        recs.sort_by_individual_position_allele().unwrap();
+        let sites = GrmSites::new(freq, Level::IndividualLevel);
+        for (id1, id2) in [(1, 0), (2, 0), (3, 0), (3, 2), (3, 1)] {
+            let got = sites.relationship(recs.iter_individual_pair_pos_allele_count(id1, id2));
+            assert!((got - dense_relationship(id1, id2, 2)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn grm_of_genomes_equals_the_sum_over_all_sites() {
+        let mut recs = records();
+        let freq = calc_allele_frequency(&mut recs, N_GENOMES).unwrap();
+        recs.sort_by_genome_position_allele().unwrap();
+        let sites = GrmSites::new(freq, Level::HaplotypeLevel);
+        for (id1, id2) in [(1, 0), (2, 0), (6, 0), (7, 3)] {
+            let got = sites.relationship(recs.iter_genome_pair_pos_allele_count(id1, id2));
+            assert!((got - dense_relationship(id1, id2, 1)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn cosine_is_the_dot_product_over_the_product_of_norms() {
+        // counts (2, 1) and (1, 0): dot 2, norms sqrt(5) and 1
+        let counts = [((10, 2), 2, 1), ((20, 2), 1, 0)];
+        let (dot, norms) = cosine_parts(counts.into_iter());
+        assert_eq!(dot, 2.0);
+        assert!((norms - 5f64.sqrt()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn jaccard_counts_shared_and_total_copies() {
+        let counts = [((10, 2), 2, 1), ((20, 2), 1, 0), ((30, 2), 0, 1)];
+        assert_eq!(jaccard_counts(counts.into_iter()), (1.0, 4.0));
+    }
 }
