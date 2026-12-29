@@ -140,7 +140,7 @@ pub enum Commands {
         chunk_size: usize,
 
         /// optional min frequency of rare variant to be considered
-        #[arg(short = 'a', long)]
+        #[arg(long)]
         min_ac: Option<u32>,
 
         /// optional max frequency of rare variant to be considered
@@ -277,4 +277,10 @@ pub enum SharingMetric {
     Cosine,
     Jaccard,
     GRM,
+}
+
+#[test]
+fn cli_definition_is_consistent() {
+    use clap::CommandFactory;
+    Cli::command().debug_assert();
 }
