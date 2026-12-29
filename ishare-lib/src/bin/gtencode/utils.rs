@@ -191,7 +191,7 @@ pub fn calc_allele_frequency(
     }
     let posallele2freq = rec
         .records()
-        .chunk_by(|a, b| a.get_pos_allele() < b.get_pos_allele())
+        .chunk_by(|a, b| a.get_pos_allele() == b.get_pos_allele())
         .map(|chunks| {
             (
                 chunks[0].get_pos_allele(),
@@ -359,4 +359,28 @@ fn drop_reference_allele_keeps_alternate_alleles_in_order() {
     drop_reference_allele(&mut recs);
     let kept: Vec<_> = recs.records().iter().map(|rec| rec.get()).collect();
     assert_eq!(kept, vec![(10, 3, 2), (20, 1, 3), (30, 0, 2)]);
+}
+
+#[test]
+fn calc_allele_frequency_counts_the_carriers_of_each_allele() {
+    use ishare::genotype::rare::{GenotypeRecord, GenotypeRecordSortStatus};
+    let record = |position, genome, allele| {
+        let mut rec = GenotypeRecord::new(0);
+        rec.set(position, genome, allele);
+        rec
+    };
+    let mut recs = GenotypeRecords::new(
+        vec![
+            record(20, 3, 2),
+            record(10, 0, 2),
+            record(10, 2, 2),
+            record(20, 0, 2),
+            record(10, 1, 2),
+        ],
+        GenotypeRecordSortStatus::Unsorted,
+    );
+    let freq = calc_allele_frequency(&mut recs, 10).unwrap();
+    assert_eq!(freq.len(), 2);
+    assert!((freq[&(10, 2)] - 0.3).abs() < 1e-12);
+    assert!((freq[&(20, 2)] - 0.2).abs() < 1e-12);
 }
