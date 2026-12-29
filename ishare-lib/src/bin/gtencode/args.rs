@@ -182,8 +182,14 @@ pub enum Commands {
         /// visited, which is much faster when all pairs of a large sample
         /// are wanted. Jaccard metric only. The ids selected by --id or
         /// --groups are treated as one set, and the result is a table of the
-        /// sharing pairs written to '<output>.pairs' (parquet columns id1,
-        /// id2, shared, sharing); every pair not listed has a sharing of 0.
+        /// sharing pairs written to '<output>.pairs', a parquet file with
+        /// four columns. id1 and id2 are numbered as the rows of the default
+        /// output (positions in the '.ind' table at individual level, genome
+        /// numbers at haplotype level), with id1 > id2. shared is the number
+        /// of shared allele copies and sharing is the Jaccard index. Every
+        /// pair not listed has a sharing of 0, including the pairs for which
+        /// the default mode writes NaN because neither id carries a rare
+        /// allele.
         #[arg(long)]
         by_allele: bool,
     },
