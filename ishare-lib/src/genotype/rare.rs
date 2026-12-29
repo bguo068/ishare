@@ -10,6 +10,7 @@ use itertools::{
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_writer::ArrowWriter;
+use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -442,8 +443,13 @@ impl GenotypeRecords {
             .change_context(IshareError::RareGenotype)?;
         // writer
         let file = File::create(p.as_ref()).change_context(IshareError::RareGenotype)?;
-        // -- default writer properties
-        let props = WriterProperties::builder().build();
+        // sorted records differ little from one to the next, so their
+        // differences pack into far fewer bits than the records themselves
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_BINARY_PACKED)
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .build();
         let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))
             .change_context(IshareError::RareGenotype)?;
         // write batch
@@ -1007,6 +1013,20 @@ mod tests {
                 assert_eq!(original.get(), loaded.get());
             }
 
+            Ok(())
+        }
+
+        #[test]
+        fn test_parquet_is_compressed() -> Result<()> {
+            use parquet::file::reader::{FileReader, SerializedFileReader};
+
+            let temp_dir = tempdir().unwrap();
+            let temp_path = temp_dir.path().join("test.parquet");
+            create_test_data().into_parquet_file(&temp_path)?;
+
+            let reader = SerializedFileReader::new(File::open(&temp_path).unwrap()).unwrap();
+            let column = reader.metadata().row_group(0).column(0);
+            assert!(matches!(column.compression(), Compression::ZSTD(_)));
             Ok(())
         }
 
