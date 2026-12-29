@@ -9,6 +9,7 @@ use std::path::Path;
 
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_writer::ArrowWriter;
+use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -192,8 +193,9 @@ impl Individuals {
             .change_context(IshareError::Individual)?;
         // writer
         let file = File::create(p.as_ref()).change_context(IshareError::Individual)?;
-        // -- default writer properties
-        let props = WriterProperties::builder().build();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .build();
         let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))
             .change_context(IshareError::Individual)?;
         // write batch
