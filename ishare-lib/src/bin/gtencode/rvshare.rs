@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use crate::args::Level;
 use crate::args::SharingMetric;
 use crate::args::SharingType;
+use crate::utils::drop_reference_allele;
 use crate::utils::prep_groups;
 use crate::utils::read_and_concat_rare_genotypes;
 
@@ -59,6 +60,7 @@ pub fn main_rvshare(args: &Commands) -> Result<()> {
         to_processed_records,
         target_group_pairs,
         by_allele,
+        alt_only,
     } = args
     {
         let min_jaccard = min_sharing.unwrap_or(-1.0f64);
@@ -88,8 +90,11 @@ pub fn main_rvshare(args: &Commands) -> Result<()> {
         let (mut records, inds, freq_map) = if *from_processed_records {
             info!("read input genotype records from processed records");
             // read processed records
-            let records =
+            let mut records =
                 GenotypeRecords::from_parquet_file(&rec[0]).change_context(GtencodeError::Input)?;
+            if *alt_only {
+                drop_reference_allele(&mut records);
+            }
             let ind_file = rec[0].with_extension("ind");
             let inds = ishare::indiv::Individuals::from_parquet_file(&ind_file)
                 .change_context(GtencodeError::Input)
@@ -109,6 +114,10 @@ pub fn main_rvshare(args: &Commands) -> Result<()> {
         } else {
             info!("read and concat genotype records");
             let (mut records, inds) = read_and_concat_rare_genotypes(rec, cli.min_ac, cli.max_ac)?;
+            if *alt_only {
+                info!("leave out rare copies of the reference allele");
+                drop_reference_allele(&mut records);
+            }
             let freq_map = if matches!(cli.metric, SharingMetric::GRM) {
                 info!("build allele frequency map");
                 let freq_map =

@@ -192,6 +192,18 @@ pub enum Commands {
         /// allele.
         #[arg(long)]
         by_allele: bool,
+
+        /// optional flag. if set, rare copies of the reference allele are
+        /// left out, so that only alternate alleles are shared. Where the
+        /// reference allele of the encoded VCF is the ancestral allele, this
+        /// restricts sharing to derived alleles. Applied after --min-ac and
+        /// --max-ac, and to the records written by --to-processed-records.
+        /// The reference allele is the allele numbered 1 in the records; at
+        /// a site where no genome carries the reference allele the encoder
+        /// gives that number to the first alternate allele, which is then
+        /// left out if it is rare.
+        #[arg(long)]
+        alt_only: bool,
     },
     /// Run binary trait SKAT-O test
     /// see details in Lee et al 2012 AJHG: https://www.cell.com/ajhg/fulltext/S0002-9297(12)00316-3

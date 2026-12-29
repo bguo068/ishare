@@ -314,6 +314,15 @@ pub fn read_and_concat_rare_genotypes(
     Ok((records, inds))
 }
 
+/// Number the encoder gives to the first allele observed at a site, which is
+/// the reference allele unless no genome carries it.
+pub const REFERENCE_ALLELE: u8 = 1;
+
+pub fn drop_reference_allele(recs: &mut GenotypeRecords) {
+    recs.records_mut()
+        .retain(|rec| rec.get_allele() != REFERENCE_ALLELE);
+}
+
 pub fn filter_rv_by_frequency(recs: &mut GenotypeRecords, min_ac: u32, max_ac: u32) -> Result<()> {
     if !recs.is_sorted_by_postion_allele_genome() {
         recs.sort_by_position_allele_genome()
@@ -327,4 +336,27 @@ pub fn filter_rv_by_frequency(recs: &mut GenotypeRecords, min_ac: u32, max_ac: u
 
     recs.records_mut().retain(|rec| !rec.is_sentinel());
     Ok(())
+}
+
+#[test]
+fn drop_reference_allele_keeps_alternate_alleles_in_order() {
+    use ishare::genotype::rare::{GenotypeRecord, GenotypeRecordSortStatus};
+    let record = |position, genome, allele| {
+        let mut rec = GenotypeRecord::new(0);
+        rec.set(position, genome, allele);
+        rec
+    };
+    let mut recs = GenotypeRecords::new(
+        vec![
+            record(10, 0, REFERENCE_ALLELE),
+            record(10, 3, 2),
+            record(20, 1, 3),
+            record(20, 2, REFERENCE_ALLELE),
+            record(30, 0, 2),
+        ],
+        GenotypeRecordSortStatus::Unsorted,
+    );
+    drop_reference_allele(&mut recs);
+    let kept: Vec<_> = recs.records().iter().map(|rec| rec.get()).collect();
+    assert_eq!(kept, vec![(10, 3, 2), (20, 1, 3), (30, 0, 2)]);
 }
