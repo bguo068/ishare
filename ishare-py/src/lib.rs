@@ -20,7 +20,7 @@ use ishare::{
     site::Sites,
     stat::ihs::{adjust_pvalues as adjust, ihs_from_vcfs, IhsParams, PvalueCorrection},
     utils::path::from_prefix,
-    vcf::read_vcf,
+    vcf::{read_vcf, RareAlleles},
 };
 use numpy::{IntoPyArray, ToPyArray};
 use pyo3::{
@@ -630,7 +630,8 @@ impl RVar {
             .into_par_iter()
             .map(|region| {
                 // (sites, individuals, GenotypeRecords)
-                let res = read_vcf(&target_samples, ginfo, vcf, max_maf, region);
+                let rare = RareAlleles::BelowFrequency(max_maf);
+                let res = read_vcf(&target_samples, ginfo, vcf, rare, region);
                 if region.is_some() {
                     println!("{region:?}");
                 }

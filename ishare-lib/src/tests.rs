@@ -13,8 +13,18 @@ fn compare_table_matrix_enc() {
     // alleles are rare if ac < floor(nsam * max_maf * 2); with 500 samples this
     // must be well above 0.001 (threshold 1, i.e. no carriers) to get any records
     let max_maf = 0.05f64;
-    let (sit, _ind, rec) = read_vcf(&AHashSet::new(), &ginfo, vcf_path, max_maf, None).unwrap();
-    assert!(!rec.records().is_empty(), "no rare variant records to compare");
+    let (sit, _ind, rec) = read_vcf(
+        &AHashSet::new(),
+        &ginfo,
+        vcf_path,
+        RareAlleles::BelowFrequency(max_maf),
+        None,
+    )
+    .unwrap();
+    assert!(
+        !rec.records().is_empty(),
+        "no rare variant records to compare"
+    );
 
     // here use a very low min_maf to encode rare variants and common varints in matrix,
     // so that it can use be to very the accuracy of table encoding of rare variants
@@ -95,7 +105,14 @@ fn missing_calls_are_not_encoded() {
     bcf::index::build(&path, None, 1, bcf::index::Type::Csi(14)).unwrap();
 
     // rare: allele count below floor(20 * 0.1 * 2) = 4
-    let (_sit, _ind, rec) = read_vcf(&AHashSet::new(), &ginfo, &path, 0.1, None).unwrap();
+    let (_sit, _ind, rec) = read_vcf(
+        &AHashSet::new(),
+        &ginfo,
+        &path,
+        RareAlleles::BelowFrequency(0.1),
+        None,
+    )
+    .unwrap();
     let mut got: Vec<(u32, u32)> = rec
         .records()
         .iter()
@@ -103,7 +120,72 @@ fn missing_calls_are_not_encoded() {
         .collect();
     got.sort();
     // only sample 0 (genomes 0 and 1) carries a rare allele at each site
-    assert_eq!(got, vec![(99, 0), (99, 1), (199, 0), (199, 1), (299, 0), (299, 1)]);
+    assert_eq!(
+        got,
+        vec![(99, 0), (99, 1), (199, 0), (199, 1), (299, 0), (299, 1)]
+    );
+}
+
+/// With a list of alleles the table holds the carriers of exactly those
+/// alleles, common ones included. Listing what the frequency threshold selects
+/// must therefore give the same table as the threshold.
+#[test]
+fn listed_alleles_replace_the_frequency_threshold() {
+    use std::io::Write;
+
+    let ginfo = GenomeInfo::from_toml_file("../testdata/dir001/genome.toml").unwrap();
+    let vcf_path = "../testdata/dir001/bcf/sel_chr1.bcf";
+    let encode = |rare| read_vcf(&AHashSet::new(), &ginfo, vcf_path, rare, None).unwrap();
+    // (position, nucleotide, genome) of every record
+    let carriers = |rare| {
+        let (sites, _, rec) = encode(rare);
+        let mut out: Vec<(u32, u8, u32)> = rec
+            .records()
+            .iter()
+            .map(|r| {
+                let alleles = sites.get_site_by_position(r.get_position()).unwrap();
+                let nth = r.get_allele() as usize - 1;
+                let allele = alleles.split(|x| *x == b' ').nth(nth).unwrap();
+                (r.get_position(), allele[0], r.get_genome())
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let every = carriers(RareAlleles::BelowFrequency(1.1));
+    let below = carriers(RareAlleles::BelowFrequency(0.05));
+    assert!(!below.is_empty() && below.len() < every.len());
+
+    // written out as a user would and read back; the header-less file is
+    // 1-based, and an insertion in it is left out
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    for (pos, allele, _) in &below {
+        writeln!(file, "chr1\t{}\t{}", pos + 1, *allele as char).unwrap();
+    }
+    writeln!(file, "chr1\t100\tACG").unwrap();
+    let (listed, n_left_out) = read_allele_list(file.path(), &ginfo).unwrap();
+    assert_eq!(n_left_out, 1);
+    assert_eq!(carriers(RareAlleles::Listed(&listed)), below);
+
+    // the complement holds the common alleles
+    let common: AlleleSet = every
+        .iter()
+        .map(|(pos, allele, _)| (*pos, *allele))
+        .filter(|allele| !listed.contains(allele))
+        .collect();
+    let of_common = carriers(RareAlleles::Listed(&common));
+    assert_eq!(of_common.len() + below.len(), every.len());
+}
+
+#[test]
+fn allele_list_errors_are_reported() {
+    let ginfo = GenomeInfo::from_toml_file("../testdata/dir001/genome.toml").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for bad in ["chr1\t10", "chrNope\t10\tA", "chr1\tten\tA", "chr1\t0\tA"] {
+        let path = dir.path().join("list.tsv");
+        std::fs::write(&path, bad).unwrap();
+        assert!(read_allele_list(&path, &ginfo).is_err(), "accepted '{bad}'");
+    }
 }
 
 /// Counting sharing allele by allele must give, for every pair, exactly what
@@ -115,7 +197,14 @@ fn by_allele_sharing_matches_pair_by_pair() {
 
     let ginfo = GenomeInfo::from_toml_file("../testdata/dir001/genome.toml").unwrap();
     let vcf_path = "../testdata/dir001/bcf/sel_chr1.bcf";
-    let (_sit, ind, mut rec) = read_vcf(&AHashSet::new(), &ginfo, vcf_path, 0.05, None).unwrap();
+    let (_sit, ind, mut rec) = read_vcf(
+        &AHashSet::new(),
+        &ginfo,
+        vcf_path,
+        RareAlleles::BelowFrequency(0.05),
+        None,
+    )
+    .unwrap();
     let n_ind = ind.v().len() as u32;
 
     for by_individual in [true, false] {
@@ -123,7 +212,12 @@ fn by_allele_sharing_matches_pair_by_pair() {
         let fast = jaccard_by_allele(&rec, by_individual).unwrap();
         assert!(!fast.is_empty());
         let fast: HashMap<(u32, u32), (u32, f64)> = (0..fast.len())
-            .map(|k| ((fast.id1[k], fast.id2[k]), (fast.shared[k], fast.jaccard[k])))
+            .map(|k| {
+                (
+                    (fast.id1[k], fast.id2[k]),
+                    (fast.shared[k], fast.jaccard[k]),
+                )
+            })
             .collect();
 
         let n = if by_individual {

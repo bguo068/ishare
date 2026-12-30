@@ -35,6 +35,12 @@ pub enum Commands {
         /// for matrix encoding only keep variants with maf no less than the threshold;
         #[arg(short = 'T', long, default_value_t = 0.001)]
         threshold_maf: f64,
+        /// For table encoding: path to a list of the alleles to treat as rare, in place of the
+        /// frequency threshold (input). Tab-separated without header: chromosome, 1-based position,
+        /// allele. Use it when rare is defined outside the encoded samples, for example by the
+        /// frequency in a reference panel or by the highest frequency among ancestry groups
+        #[arg(short = 'R', long, conflicts_with_all = ["matrix", "threshold_maf"])]
+        rare_alleles: Option<PathBuf>,
     },
 
     /// calculate sample pair discordance

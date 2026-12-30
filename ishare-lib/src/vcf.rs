@@ -25,11 +25,23 @@ const MAX_ALLELES_PER_SITE: usize = (u8::MAX - 1) as usize;
 /// itself be the rare one).
 const MISSING_ALLELE: u8 = u8::MAX;
 
+/// Alleles given by genome-wide position and nucleotide.
+pub type AlleleSet = AHashSet<(u32, u8)>;
+
+/// Which alleles the table encoding treats as rare.
+#[derive(Clone, Copy)]
+pub enum RareAlleles<'a> {
+    /// Those with a count among the encoded samples below this frequency
+    BelowFrequency(f64),
+    /// Those in the set, whatever their count among the encoded samples
+    Listed(&'a AlleleSet),
+}
+
 pub fn read_vcf(
     target_samples: &AHashSet<String>,
     gconfig: &GenomeInfo,
     vcf_path: impl AsRef<Path>,
-    max_maf: f64,
+    rare_alleles: RareAlleles,
     region: Option<(u32, u64, Option<u64>)>,
 ) -> Result<(Sites, Individuals, GenotypeRecords)> {
     let mut bcf = IndexedReader::from_path(vcf_path).change_context(IshareError::Vcf)?;
@@ -81,7 +93,12 @@ pub fn read_vcf(
     );
     let sel_nsam = individuals.v().len();
 
-    let ac_thres = (sel_nsam as f64 * max_maf * 2.0).floor() as usize;
+    let is_rare = |pos: u32, allele: &[u8], count: usize| match rare_alleles {
+        RareAlleles::BelowFrequency(max_maf) => {
+            count < (sel_nsam as f64 * max_maf * 2.0).floor() as usize
+        }
+        RareAlleles::Listed(listed) => allele.len() == 1 && listed.contains(&(pos, allele[0])),
+    };
 
     let mut ab = AlleleBuffer::new();
     let mut rid_last = None;
@@ -139,7 +156,7 @@ pub fn read_vcf(
                     &mut allele_counts,
                     &mut allele_is_rare,
                 );
-                if !output_rare_allele_records(buffers, &gt, pos_last, ac_thres)? {
+                if !output_rare_allele_records(buffers, &gt, pos_last, is_rare)? {
                     n_sites_skipped += 1;
                 }
             }
@@ -240,7 +257,7 @@ pub fn read_vcf(
             &mut allele_counts,
             &mut allele_is_rare,
         );
-        if !output_rare_allele_records(buffers, &gt, pos_last, ac_thres)? {
+        if !output_rare_allele_records(buffers, &gt, pos_last, is_rare)? {
             n_sites_skipped += 1;
         }
     }
@@ -457,7 +474,7 @@ fn output_rare_allele_records(
     buffers: ParamBufferInfo,
     gt: &[u8],
     pos: u32,
-    ac_thres: usize,
+    is_rare: impl Fn(u32, &[u8], usize) -> bool,
 ) -> Result<bool> {
     let (sites, records, ab, allele_counts, allele_is_rare) = buffers;
     // Get allele counts
@@ -489,11 +506,7 @@ fn output_rare_allele_records(
     // encode the REF and all ALT alleles with non-zero allele counts
     let mut new_encode = 1u8;
     for (i, ac) in allele_counts.iter().enumerate() {
-        if *ac < ac_thres {
-            allele_is_rare.push(true);
-        } else {
-            allele_is_rare.push(false);
-        }
+        allele_is_rare.push(is_rare(pos, ab.get(i), *ac));
         // for ALT allele with allele count > 0
         if *ac > 0 {
             ab.set_enc(i as u8, new_encode);
@@ -526,6 +539,41 @@ fn output_rare_allele_records(
     // add sites info
     sites.add_site(pos, ab).change_context(IshareError::Vcf)?;
     Ok(true)
+}
+
+/// Read a tab-separated list of chromosome, 1-based position and nucleotide.
+/// Alleles that are not a single nucleotide are left out, as the encoding
+/// leaves out their sites, and their number is returned beside the set.
+pub fn read_allele_list(path: impl AsRef<Path>, ginfo: &GenomeInfo) -> Result<(AlleleSet, usize)> {
+    let mut alleles = AlleleSet::new();
+    let mut n_left_out = 0;
+    let text = std::fs::read_to_string(path).change_context(IshareError::Vcf)?;
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let invalid = || format!("expected chromosome, position and nucleotide in '{line}'");
+        let mut fields = line.split('\t');
+        let (Some(chrname), Some(pos), Some(allele)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            bail!(IshareError::Vcf.into_report().attach(invalid()));
+        };
+        let chrid = ginfo
+            .idx
+            .get(chrname)
+            .ok_or(IshareError::Vcf)
+            .attach_with(|| format!("chromosome '{chrname}' is not in the genome info"))?;
+        let pos: u32 = pos
+            .parse()
+            .change_context(IshareError::Vcf)
+            .attach_with(invalid)?;
+        ensure!(pos > 0, IshareError::Vcf.into_report().attach(invalid()));
+        match allele.as_bytes() {
+            [nucleotide] => {
+                alleles.insert((ginfo.to_gw_pos(*chrid, pos - 1), *nucleotide));
+            }
+            _ => n_left_out += 1,
+        }
+    }
+    Ok((alleles, n_left_out))
 }
 
 pub fn read_pos_from_text_file(file_path: &str, ginfo: &GenomeInfo) -> Result<Vec<u32>> {
