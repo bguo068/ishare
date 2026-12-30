@@ -1,0 +1,31 @@
+# Development environment for this workspace on machines without root access.
+# It has the Rust and C toolchains, libclang for rust-htslib, and OpenBLAS for
+# the skato crate, so that nothing is taken from the host:
+#
+#   pixi run cargo test
+#   pixi run cargo build --release --bin gtencode --features skato
+
+[workspace]
+name = "ishare"
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64"]
+
+[dependencies]
+rust = "*"
+c-compiler = "*"
+cxx-compiler = "*"
+make = "*"
+pkg-config = "*"
+# bindgen 0.69 (via rust-htslib) cannot parse the htslib headers with a newer libclang
+clangdev = ">=16,<19"
+bzip2 = "*"
+xz = "*"
+zlib = "*"
+libcurl = "*"
+# openssl-sys 0.9 does not accept OpenSSL 4
+openssl = "3.*"
+# has openblas.pc, which openblas-src looks for with the feature openblas-system
+openblas = "*"
+
+[activation]
+scripts = ["pixi_activate.sh"]
