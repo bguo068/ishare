@@ -52,12 +52,17 @@ sudo apt update
 sudo apt install -y build-essential pkg-config git clang libclang-dev
 ```
 
-- Without root access (e.g. Linux clusters): use conda or pixi
+- Without root access (e.g. Linux clusters): use the pixi environment of this
+repository, which has Rust, the compilers, `libclang` and OpenBLAS
 
 ```sh
-conda install -c conda-forge clang libclang   # or: pixi add clang libclang
-export LIBCLANG_PATH=$CONDA_PREFIX/lib
+pixi run cargo test
+pixi run cargo build --release --bin gtencode
 ```
+
+OpenBLAS is needed only for the optional `skato` feature (`--features skato`).
+Without pixi, install it with `libopenblas-dev` (Ubuntu) or `brew install
+openblas` (macOS; see `ishare-skato/Cargo.toml`).
 
 ## 🧑‍💻 Setting Up VSCode (Recommended)
 

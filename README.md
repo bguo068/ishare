@@ -106,10 +106,12 @@ supported due to compatibility issues with the `rust-htslib` dependency.
 LIBCLANG_PATH environment variable`.
     - Ubuntu/Debian: `sudo apt install build-essential clang libclang-dev`
     - macOS: `xcode-select --install`
-    - Without root access (e.g. on Linux clusters), install them with conda or
-      pixi and point `LIBCLANG_PATH` at the environment:
+    - Without root access (e.g. on Linux clusters), prefix the commands below
+      with `pixi run`, which takes everything from the `pixi.toml` of this
+      repository, or install them with conda and point `LIBCLANG_PATH` at the
+      environment:
       ```sh
-      conda install -c conda-forge clang libclang   # or: pixi add clang libclang
+      conda install -c conda-forge clang libclang
       export LIBCLANG_PATH=$CONDA_PREFIX/lib
       ```
 3. **Rust:** Ensure `cargo` and the necessary toolchain are installed to compile
