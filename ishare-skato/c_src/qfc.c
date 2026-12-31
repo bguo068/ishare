@@ -22,13 +22,14 @@ typedef int BOOL;
 
 // extern "C" {
 
-static double sigma_sq, lambda_max, lambda_min, mean, q_rho;
-static double intl, ersm;
-static int count, n_lambdas, limits;
-static BOOL ndtsrt, fail;
-static int *df_arr, *th;
-static double *lambda_arr, *non_centrality_arr;
-static jmp_buf env;
+/* one copy per thread, so that variant sets can be tested in parallel */
+static _Thread_local double sigma_sq, lambda_max, lambda_min, mean, q_rho;
+static _Thread_local double intl, ersm;
+static _Thread_local int count, n_lambdas, limits;
+static _Thread_local BOOL ndtsrt, fail;
+static _Thread_local int *df_arr, *th;
+static _Thread_local double *lambda_arr, *non_centrality_arr;
+static _Thread_local jmp_buf env;
 
 static double exp1(double x) /* to avoid underflows  */
 {
@@ -38,7 +39,6 @@ static double exp1(double x) /* to avoid underflows  */
 static void counter(void)
 /*  count number of calls to errbd, truncation, cfe */
 {
-  extern int count, limits;
   count = count + 1;
   if (count > limits)
     longjmp(env, 1);
@@ -74,10 +74,6 @@ static void order(void)
 {
   int j, k;
   double lj;
-  extern double *lambda_arr;
-  extern int *th;
-  extern int n_lambdas;
-  extern BOOL ndtsrt;
   for (j = 0; j < n_lambdas; j++) {
     lj = fabs(lambda_arr[j]);
     for (k = j - 1; k >= 0; k--) {
@@ -99,9 +95,6 @@ static double errbd(double u, double *cx)
 {
   double sum1, lj, ncj, x, y, xconst;
   int j, nj;
-  extern double sigma_sq, *lambda_arr, *non_centrality_arr;
-  extern int *df_arr;
-  extern int n_lambdas;
   counter();
   xconst = u * sigma_sq;
   sum1 = u * xconst;
@@ -124,7 +117,6 @@ static double ctff(double accx, double *upn)
     p(qf < ctff) < accx otherwise */
 {
   double u1, u2, u, rb, xconst, c1, c2;
-  extern double lambda_min, lambda_max, mean;
   u2 = *upn;
   u1 = 0.0;
   c1 = mean;
@@ -154,9 +146,6 @@ static double truncation(double u, double tausq)
 {
   double sum1, sum2, prod1, prod2, prod3, lj, ncj, x, y, err1, err2;
   int j, nj, s;
-  extern double sigma_sq, *lambda_arr, *non_centrality_arr;
-  extern int *df_arr;
-  extern int n_lambdas;
 
   counter();
   sum1 = 0.0;
@@ -224,11 +213,6 @@ static void integrate(int nterm, double interv, double tausq, BOOL mainx)
 {
   double inpi, u, sum1, sum2, sum3, x, y, z;
   int k, j, nj;
-  extern double intl, ersm;
-  extern double sigma_sq, q_rho;
-  extern int *df_arr;
-  extern double *lambda_arr, *non_centrality_arr;
-  extern int n_lambdas;
   inpi = interv / pi;
   for (k = nterm; k >= 0; k--) {
     u = (k + 0.5) * interv;
@@ -262,10 +246,6 @@ static double cfe(double x)
 {
   double axl, axl1, axl2, sxl, sum1, lj;
   int j, k, t;
-  extern BOOL ndtsrt, fail;
-  extern int *th, *df_arr;
-  extern double *lambda_arr, *non_centrality_arr;
-  extern int n_lambdas;
   counter();
   if (ndtsrt)
     order();
@@ -334,12 +314,6 @@ output:
   int j, df_j, nt, ntm;
   double acc1, abs_lambda_max, xlim, xnt, xntm;
   double utx, tausq, sd, intv, intv1, x, up, un, d1, d2, lambda_j, noncentral_j;
-  extern double sigma_sq, lambda_max, lambda_min, mean;
-  extern double intl, ersm;
-  extern int n_lambdas, limits;
-  extern double q_rho;
-  extern int *df_arr, *th;
-  extern double *lambda_arr, *non_centrality_arr;
   double qfval = -1.0;
   static int rats[] = {1, 2, 4, 8};
 
