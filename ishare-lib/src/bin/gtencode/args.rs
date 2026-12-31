@@ -195,7 +195,12 @@ pub enum Commands {
         /// of shared allele copies and sharing is the Jaccard index. Every
         /// pair not listed has a sharing of 0, including the pairs for which
         /// the default mode writes NaN because neither id carries a rare
-        /// allele.
+        /// allele. Memory and output grow with the number of sharing pairs.
+        /// When nearly all pairs share something, as with a frequency cutoff
+        /// of 0.01 or more, this mode is still faster but needs about twice
+        /// the memory of the default one (113 against 71 GB for 60,000
+        /// individuals; 8 against 71 GB at a cutoff of 0.001). A lower
+        /// --max-ac reduces it.
         #[arg(long)]
         by_allele: bool,
 
