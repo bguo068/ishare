@@ -36,9 +36,15 @@ pub enum Commands {
         #[arg(short = 'T', long, default_value_t = 0.001)]
         threshold_maf: f64,
         /// For table encoding: path to a list of the alleles to treat as rare, in place of the
-        /// frequency threshold (input). Tab-separated without header: chromosome, 1-based position,
-        /// allele. Use it when rare is defined outside the encoded samples, for example by the
-        /// frequency in a reference panel or by the highest frequency among ancestry groups
+        /// frequency threshold (input).
+        ///
+        /// Tab-separated without header, one allele per line: chromosome as named in the genome
+        /// info, 1-based position, nucleotide. Exactly the listed alleles are stored, whatever
+        /// their count among the encoded samples; the reference allele can be listed too. Listed
+        /// alleles that no sample carries have no effect. Alleles that are not single nucleotides
+        /// are skipped, and their number is printed. Use it when rare is defined outside the
+        /// encoded samples or not by one frequency, for example by the frequency in a reference
+        /// panel or by the mean frequency over ancestry groups
         #[arg(short = 'R', long, conflicts_with_all = ["matrix", "threshold_maf"])]
         rare_alleles: Option<PathBuf>,
     },
