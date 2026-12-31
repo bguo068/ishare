@@ -3,7 +3,26 @@ use error_stack::*;
 use skato::*;
 
 use super::Commands;
-use ishare::{genotype::rare::GenotypeRecords, indiv::Individuals, site::Sites};
+use ishare::{
+    genotype::rare::{GenotypeRecord, GenotypeRecords},
+    indiv::Individuals,
+    site::Sites,
+};
+use std::collections::BTreeMap;
+
+/// Carriers of each allele. Alleles of one site are separate variants, and an
+/// individual with two copies has one entry.
+fn carriers_by_allele(records: &[GenotypeRecord]) -> Vec<Carriers> {
+    let mut variants = BTreeMap::<(u32, u8), BTreeMap<u32, f64>>::new();
+    for r in records {
+        let copies = variants.entry(r.get_pos_allele()).or_default();
+        *copies.entry(r.get_individual()).or_default() += 1.0;
+    }
+    variants
+        .into_values()
+        .map(|carriers| carriers.into_iter().collect())
+        .collect()
+}
 
 pub fn main_skato(args: &Commands) -> Result<()> {
     if let Commands::Skato {
@@ -60,12 +79,9 @@ pub fn main_skato(args: &Commands) -> Result<()> {
 
         // make a fake y matrix
         let y = Array1::<f64>::from_iter((0..nsams).map(|n| (n % 2) as f64));
-        // MU
-        let mu = run_logistic_regression_b(&x, &y);
-        // PI
-        // println!("get PI");
-        let pi: Array1<f64> = mu.clone().map(|mu_i| mu_i * (1.0 - mu_i));
-        let rho_vec = vec![0.1, 0.3, 0.5, 0.7, 0.9];
+        let null = NullModel::fit(&x, &y);
+        let bootstrap = (nsams < SMALL_SAMPLE)
+            .then(|| BootstrapResiduals::new(&null, BOOTSTRAPS, &mut rand::rng()));
 
         // iterator windows
         for (istep, (min_idx, max_idx)) in it1.zip(it2).enumerate() {
@@ -89,58 +105,11 @@ pub fn main_skato(args: &Commands) -> Result<()> {
                 continue;
             }
             println!("\tnumber of selected records: {}", sel_records.len());
-            let nsites = *window;
-
-            {
-                println!("\tprepare matrix for call skat-o test");
-                // build matrix
-                let mut z = Array2::<f64>::zeros([nsams, nsites]);
-                // get genotype data Z
-                println!("get genotype data Z");
-                let mut target_pos_idx = 0;
-                for r in sel_records {
-                    let gw_pos = r.get_position();
-                    let (global_idx, _global_idx_plus) = sites.get_idx_by_position(gw_pos);
-                    // dbg!(global_idx, global_idx_plus);
-                    // idx within selected sites
-                    let pos_idx = global_idx - min_idx;
-                    let sam_idx = r.get_genome() / 2;
-                    // assert!(sam_idx < nsams as u32);
-                    // dbg!(pos_idx, nsites, sitepos.len());
-                    assert!(pos_idx < nsites,);
-                    z[[sam_idx as usize, pos_idx]] += 1.0;
-                    if (pos_idx != 0) && (target_pos_idx == 0) {
-                        target_pos_idx = pos_idx;
-                    }
-                }
-                // MAF
-                println!("get MAF");
-                let maf = get_maf(&z);
-                // WEIGHTS
-                println!("get WEIGHTS");
-                let mut weights = Vec::new();
-                get_beta_weights(&maf, 1.0, 25.0, &mut weights);
-                let weights: Array1<f64> = weights.into();
-                // X1
-                println!("get X1");
-                let x1 = make_mat_x1(&x);
-
-                println!("\trun Skat-O test");
-                let mut calculator = SkatOCalculator::new(&x1, z, &weights, &y, &mu, &pi, &rho_vec);
-                println!("\tmultiply_weight_to_z");
-                calculator.multiply_weight_to_z();
-                println!("\tmultiply_p_to_z");
-                calculator.multiply_p_to_z();
-                // do this step before z multiply l (which is called in get_pmin_and_quantiles)
-                println!("\tget_t_params");
-                let t_params = calculator.get_t_params();
-                println!("\tget_pmin_and_quantiles");
-                let (_t, quantiles) = calculator.get_pmin_and_quantiles();
-                println!("\tget_t_p_value");
-                let t_pval = calculator.get_t_p_value(&quantiles, &t_params);
-
-                println!("t_pval = {t_pval}");
-            }
+            let variants = carriers_by_allele(sel_records);
+            let result = test_variant_set(&null, &variants, bootstrap.as_ref());
+            println!("\tnumber of variants        : {}", variants.len());
+            println!("\trho with smallest p-value : {}", result.best_rho());
+            println!("t_pval = {:e}", result.p_value);
         }
     }
     Ok(())
