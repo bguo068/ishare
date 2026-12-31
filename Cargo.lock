@@ -2546,6 +2546,7 @@ dependencies = [
  "ndarray-glm",
  "ndarray-linalg",
  "peroxide",
+ "rand 0.9.2",
  "statrs 0.16.1",
 ]
 
